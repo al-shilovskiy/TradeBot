@@ -24,10 +24,12 @@ public class LatencyTester
         ["Bybit"] = "https://api.bybit.com/v5/market/tickers?category=spot&symbol=BTCUSDT",
         ["Mexc"] = "https://api.mexc.com/api/v3/ticker/price?symbol=BTCUSDT",
         ["Bitget"] = "https://api.bitget.com/api/v2/spot/market/tickers?symbol=BTCUSDT",
-        ["OKX"] = "https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT",
-        ["BingX"] = "https://open-api.bingx.com/openApi/swap/v2/quote/ticker?symbol=BTC-USDT",
-        ["GateIo"] = "https://api.gateio.ws/api/v4/spot/tickers?currency_pair=BTC_USDT"
+        ["BingX"] = "https://open-api.bingx.com/openApi/swap/v2/quote/ticker?symbol=BTC-USDT"        
     };
+
+
+    //  ["OKX"] = "https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT",
+    //  ["GateIo"] = "https://api.gateio.ws/api/v4/spot/tickers?currency_pair=BTC_USDT"
 
     public LatencyTester(string outputDir, int intervalSeconds = 60)
     {

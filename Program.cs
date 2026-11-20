@@ -121,7 +121,6 @@ class Program
         ConsoleLogger.Info($"\nФайлы в: {outputDir}");
         ConsoleLogger.Info($"Полный лог консоли: {logFilePath}");
         
-
         ConsoleLogger.Close();
     }
 }
