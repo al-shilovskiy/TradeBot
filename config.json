@@ -1,0 +1,79 @@
+{
+  "mode": "paper",
+  "exchanges": {
+    "Mexc": {
+      "symbols": [ "BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LINK", "DOT", "AVAX", "NEAR", "POL", "LTC", "BCH", "ETC", "FIL", "ARB", "OP", "SUI", "APT", "ATOM", "TRX", "ICP", "HBAR", "UNI", "AAVE", "SNX", "CRV", "LDO", "GMX", "DYDX", "PENDLE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI" ]
+    },
+    "BingX": {
+      "symbols": [ "BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LINK", "DOT", "AVAX", "NEAR", "POL", "LTC", "BCH", "ETC", "FIL", "ARB", "OP", "SUI", "APT", "ATOM", "TRX", "ICP", "HBAR", "UNI", "AAVE", "SNX", "CRV", "LDO", "GMX", "DYDX", "PENDLE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI" ]
+    },
+    "Bybit": {
+      "symbols": [ "BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LINK", "DOT", "AVAX", "NEAR", "POL", "LTC", "BCH", "ETC", "FIL", "ARB", "OP", "SUI", "APT", "ATOM", "TRX", "ICP", "HBAR", "UNI", "AAVE", "SNX", "CRV", "LDO", "GMX", "DYDX", "PENDLE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI" ]
+    },
+    "Bitget": {
+      "symbols": [ "BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LINK", "DOT", "AVAX", "NEAR", "POL", "LTC", "BCH", "ETC", "FIL", "ARB", "OP", "SUI", "APT", "ATOM", "TRX", "ICP", "HBAR", "UNI", "AAVE", "SNX", "CRV", "LDO", "GMX", "DYDX", "PENDLE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI" ]
+    },
+    "KuCoin": { "symbols": [ "BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LINK", "DOT", "AVAX", "NEAR" ] }
+  },
+  "outputFolder": "monitor_output",
+  "settings": {
+    "tradeAmount": 150.0,
+    "minEdgePct": 0.25,
+    "fillTimeoutSeconds": 15,
+    "maxConcurrentPositions": 3,
+    "zScoreThreshold": 2.0,
+    "minDeviationPct": 0.15,
+    "xSpreadThreshold": -0.25,
+    "emaAlpha": 0.1,
+    "dedupSeconds": 60,
+    "heartbeatIntervalSeconds": 300,
+    "healthCheckIntervalSeconds": 30,
+    "staleThresholdSeconds": 300,
+    "latencyIntervalSeconds": 60,
+    "minExchangesPerSymbol": 3
+  },
+  "connectionDelays": {
+    "Mexc": 50,
+    "BingX": 50,
+    "Bybit": 50,
+    "Bitget": 500,
+    "GateIo": 1000,
+    "HTX": 99,
+    "KuCoin": 99
+  },
+  "telegram": {
+    "enabled": false,
+    "botToken": "",
+    "chatId": ""
+  },
+  "apiKeys": {
+    "Mexc": {
+      "key": "",
+      "secret": ""
+    },
+    "Bitget": {
+      "key": "",
+      "secret": ""
+    },
+    "Bybit": {
+      "key": "",
+      "secret": ""
+    },
+    "BingX": {
+      "key": "",
+      "secret": ""
+    },
+    "GateIo": {
+      "key": "",
+      "secret": ""
+    },
+    "HTX": {
+      "key": "",
+      "secret": ""
+    },
+    "KuCoin": {
+      "key": "",
+      "secret": ""
+    }
+  }
+}
