@@ -20,6 +20,7 @@ public class ExecutionBot : IBotController
     private readonly INotificationService _notifier;
     private readonly BotConfig _config;
     private readonly string _csvPath;
+    private StreamWriter _csvWriter;
     private readonly Dictionary<string, ActiveTrade> _trades = new();
     private readonly SemaphoreSlim _lock = new SemaphoreSlim(1, 1);
 
@@ -39,13 +40,20 @@ public class ExecutionBot : IBotController
         _config = config;
         Directory.CreateDirectory(outputDir);
         _csvPath = Path.Combine(outputDir, $"execution_results_{DateTime.Now:yyyyMMdd_HHmmss}.csv");
+        var fs = new FileStream(_csvPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+        _csvWriter = new StreamWriter(fs, System.Text.Encoding.UTF8) { AutoFlush = true };
+
+        var withKeys = _config.ApiKeys?
+    .Where(kvp => !string.IsNullOrWhiteSpace(kvp.Value?.Key))
+    .Select(kvp => kvp.Key)
+    .ToList() ?? new List<string>();
+
+        ConsoleLogger.Info($"[ExecutionBot] Биржи с API-ключами (торгуемые): {(withKeys.Count > 0 ? string.Join(", ", withKeys) : "НЕТ — торговля будет пропускаться")}");
     }
 
     public async Task RunAsync(CancellationToken ct)
     {
-        await File.WriteAllTextAsync(_csvPath,
-            "Timestamp;Type;Symbol;BuyEx;SellEx;BuyPrice;SellPrice;Qty;EdgePct;FeesPct;NetPnlUsd;NetPnlPct;Status\r\n", ct);
-
+        await _csvWriter.WriteLineAsync("Timestamp;Type;Symbol;BuyEx;SellEx;BuyPrice;SellPrice;Qty;EdgePct;FeesPct;NetPnlUsd;NetPnlPct;Status");
         ConsoleLogger.Info($"[ExecutionBot] Режим: {_config.Mode}. Объём ноги=${_config.Settings.TradeAmount}, мин.edge={_config.Settings.MinEdgePct}%, таймаут={_config.Settings.FillTimeoutSeconds}с, макс.позиций={_config.Settings.MaxConcurrentPositions}\n");
 
         try
@@ -64,8 +72,14 @@ public class ExecutionBot : IBotController
                 }
             }
         }
-        catch (OperationCanceledException)
+        finally
         {
+            try
+            {
+                await _csvWriter.FlushAsync();
+                _csvWriter.Dispose();
+            }
+            catch { /* игнорируем ошибки закрытия */ }
             ConsoleLogger.Info($"\n[ExecutionBot] Итог: FILLED={_filled}, UNWOUND={_unwound}, NO_FILL={_noFill}, STALE={_stale}, ПРОПУЩЕНО(НЕТ КЛЮЧЕЙ)={_skippedNoKey}, PnL=${_totalPnl:+0.00;-0.00}");
         }
     }
@@ -77,27 +91,6 @@ public class ExecutionBot : IBotController
             if (!_isTrading || _isPaused) return;
             if (!_engine.IsReady) return;
             if (sig.Type != "XSPREAD") return;
-            if (sig.BuyExchange == sig.SellExchange) return;
-
-            // === ПРОВЕРКА API-КЛЮЧЕЙ (только в live-режиме) ===
-            if (_config.Mode.Equals("live", StringComparison.OrdinalIgnoreCase))
-            {
-                bool hasBuyKey = _config.ApiKeys != null &&
-                                 _config.ApiKeys.TryGetValue(sig.BuyExchange, out var buyKey) &&
-                                 !string.IsNullOrEmpty(buyKey?.Key);
-
-                bool hasSellKey = _config.ApiKeys != null &&
-                                  _config.ApiKeys.TryGetValue(sig.SellExchange, out var sellKey) &&
-                                  !string.IsNullOrEmpty(sellKey?.Key);
-
-                if (!hasBuyKey || !hasSellKey)
-                {
-                    Interlocked.Increment(ref _skippedNoKey);
-                    ConsoleLogger.Debug($"[ExecBot] Пропуск {sig.Symbol} {sig.BuyExchange}->{sig.SellExchange}: нет API-ключа");
-                    return;
-                }
-            }
-            // ====================================================
 
             var snapshot = _engine.GetMarketSnapshot(sig.Symbol);
             if (snapshot == null || snapshot.Count < _config.Settings.MinExchangesPerSymbol)
@@ -106,11 +99,27 @@ public class ExecutionBot : IBotController
                 return;
             }
 
-            var buyBook = snapshot.FirstOrDefault(s => s.Exchange == sig.BuyExchange);
-            var sellBook = snapshot.FirstOrDefault(s => s.Exchange == sig.SellExchange);
-            if (buyBook == null || sellBook == null)
+            // === НОВАЯ ЛОГИКА: Фильтруем только биржи с API-ключами ===
+            var tradableBooks = snapshot
+                .Where(s => HasApiKey(s.Exchange))
+                .ToList();
+
+            if (tradableBooks.Count < 2)
             {
-                Interlocked.Increment(ref _stale);
+                // Недостаточно бирж с ключами для торговли
+                Interlocked.Increment(ref _skippedNoKey);
+                ConsoleLogger.Debug($"[ExecBot] Пропуск {sig.Symbol}: найдено {tradableBooks.Count} бирж с ключами (нужно 2+)");
+                return;
+            }
+
+            // Находим лучшую биржу для покупки (минимальный Ask среди торгуемых)
+            var buyBook = tradableBooks.OrderBy(s => s.Ask).First();
+            // Находим лучшую биржу для продажи (максимальный Bid среди торгуемых)
+            var sellBook = tradableBooks.OrderByDescending(s => s.Bid).First();
+
+            if (buyBook.Exchange == sellBook.Exchange)
+            {
+                // Нельзя торговать на одной бирже — нет спреда
                 return;
             }
 
@@ -121,25 +130,28 @@ public class ExecutionBot : IBotController
             if (liveEdge < _config.Settings.MinEdgePct)
             {
                 Interlocked.Increment(ref _stale);
-                ConsoleLogger.Debug($"- [{DateTime.UtcNow:HH:mm:ss:fff}] {sig.Symbol} STALE: сигнал edge={sig.EdgePct:F3}% -> живой edge={liveEdge:F3}%");
+                ConsoleLogger.Debug($"- [{DateTime.UtcNow:HH:mm:ss:fff}] {sig.Symbol} STALE: сигнал edge={sig.EdgePct:F3}% -> edge между торгуемыми биржами ({buyBook.Exchange}->{sellBook.Exchange})={liveEdge:F3}%");
                 return;
             }
+            // ==========================================================
 
-            string key = $"{sig.Symbol}_{sig.BuyExchange}_{sig.SellExchange}";
+            string key = $"{sig.Symbol}_{buyBook.Exchange}_{sellBook.Exchange}";
             if (_trades.ContainsKey(key)) return;
             if (_trades.Count >= _config.Settings.MaxConcurrentPositions) return;
             if (_cooldowns.TryGetValue(key, out var cd) && (DateTime.UtcNow - cd).TotalMinutes < CooldownMinutes) return;
 
             decimal qty = _config.Settings.TradeAmount / liveBuyPrice;
 
-            var buyLeg = await _executor.PlaceLimitOrder(sig.BuyExchange, sig.Symbol, OrderSide.Buy, liveBuyPrice, qty);
-            var sellLeg = await _executor.PlaceLimitOrder(sig.SellExchange, sig.Symbol, OrderSide.Sell, liveSellPrice, qty);
+            var buyLeg = await _executor.PlaceLimitOrder(buyBook.Exchange, sig.Symbol, OrderSide.Buy, liveBuyPrice, qty);
+            var sellLeg = await _executor.PlaceLimitOrder(sellBook.Exchange, sig.Symbol, OrderSide.Sell, liveSellPrice, qty);
 
             _trades[key] = new ActiveTrade
             {
                 Signal = sig,
                 BuyLeg = buyLeg,
                 SellLeg = sellLeg,
+                BuyExchange = buyBook.Exchange,
+                SellExchange = sellBook.Exchange,
                 Qty = qty,
                 StartUtc = DateTime.UtcNow,
                 LiveBuyPrice = liveBuyPrice,
@@ -147,7 +159,7 @@ public class ExecutionBot : IBotController
                 LiveEdge = liveEdge
             };
 
-            ConsoleLogger.Info($"[ExecBot] Ордера по ЖИВОМУ стакану: {sig.Symbol} buy@{liveBuyPrice:F4} sell@{liveSellPrice:F4} liveEdge={liveEdge:F3}% (buy={buyLeg.Status}, sell={sellLeg.Status})");
+            ConsoleLogger.Info($"[ExecBot] Ордера по ЖИВОМУ стакану (только биржи с ключами): {sig.Symbol} buy@{buyBook.Exchange}={liveBuyPrice:F4} sell@{sellBook.Exchange}={liveSellPrice:F4} liveEdge={liveEdge:F3}% (buy={buyLeg.Status}, sell={sellLeg.Status})");
         }
         catch (Exception ex)
         {
@@ -201,8 +213,8 @@ public class ExecutionBot : IBotController
     {
         var sig = t.Signal;
         decimal gross = t.Qty * (t.LiveSellPrice - t.LiveBuyPrice);
-        decimal buyFee = t.Qty * t.LiveBuyPrice * _executor.GetFeePct(sig.BuyExchange, unwind ? OrderType.Taker : OrderType.Maker, OrderSide.Buy);
-        decimal sellFee = t.Qty * t.LiveSellPrice * _executor.GetFeePct(sig.SellExchange, unwind ? OrderType.Taker : OrderType.Maker, OrderSide.Sell);
+        decimal buyFee = t.Qty * t.LiveBuyPrice * _executor.GetFeePct(t.BuyExchange, unwind ? OrderType.Taker : OrderType.Maker, OrderSide.Buy);
+        decimal sellFee = t.Qty * t.LiveSellPrice * _executor.GetFeePct(t.SellExchange, unwind ? OrderType.Taker : OrderType.Maker, OrderSide.Sell);
         decimal fees = buyFee + sellFee;
         decimal net = unwind ? -fees : gross - fees;
         decimal netPct = net / _config.Settings.TradeAmount * 100m;
@@ -215,25 +227,27 @@ public class ExecutionBot : IBotController
         }
         _totalPnl += net;
 
-        var line = $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff};{sig.Type};{sig.Symbol};{sig.BuyExchange};{sig.SellExchange};" +
-                   $"{t.LiveBuyPrice:F4};{t.LiveSellPrice:F4};{t.Qty:F4};{t.LiveEdge:F3};{fees / _config.Settings.TradeAmount * 100m:F3};{net:+0.00;-0.00};{netPct:+0.000;-0.000};{status}";
+        var line = $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff};{sig.Type};{sig.Symbol};" +
+           $"{t.BuyExchange};{t.SellExchange};" +
+           $"{t.LiveBuyPrice:F4};{t.LiveSellPrice:F4};{t.Qty:F4};{t.LiveEdge:F3};" +
+           $"{fees / _config.Settings.TradeAmount * 100m:F3};{net:+0.00;-0.00};{netPct:+0.000;-0.000};{status}";
 
         await _lock.WaitAsync();
-        try { await File.AppendAllTextAsync(_csvPath, line + "\r\n"); }
+        try { await _csvWriter.WriteLineAsync(line); }
         finally { _lock.Release(); }
 
         if (status == "FILLED")
         {
-            ConsoleLogger.Success($"+ [{DateTime.UtcNow:HH:mm:ss}] {sig.Symbol} {sig.BuyExchange}->{sig.SellExchange} liveEdge={t.LiveEdge:F2}% PnL=${net:+0.00;-0.00} ({netPct:+0.000}%)");
-            await _notifier.SendInfoAsync($"Сделка FILLED | {sig.Symbol} | {sig.BuyExchange} -> {sig.SellExchange} | Edge: {t.LiveEdge:F2}% | PnL: ${net:+0.00}");
+            ConsoleLogger.Success($"+ [{DateTime.UtcNow:HH:mm:ss}] {sig.Symbol} {t.BuyExchange}->{t.SellExchange} liveEdge={t.LiveEdge:F2}% PnL=${net:+0.00;-0.00} ({netPct:+0.000}%)");
+            await _notifier.SendInfoAsync($"Сделка FILLED | {sig.Symbol} | {t.BuyExchange} -> {t.SellExchange} | Edge: {t.LiveEdge:F2}% | PnL: ${net:+0.00}");
         }
         else if (status == "ONE_LEG_UNWOUND")
         {
-            ConsoleLogger.Warning($"! [{DateTime.UtcNow:HH:mm:ss}] {sig.Symbol} РАЗНОЖКА, PnL=${net:+0.00;-0.00}");
-            await _notifier.SendWarningAsync($"РАЗНОЖКА (UNWOUND)\n{sig.Symbol}\nPnL: ${net:+0.00}");
+            ConsoleLogger.Warning($"! [{DateTime.UtcNow:HH:mm:ss}] {sig.Symbol} РАЗНОЖКА ({t.BuyExchange}->{t.SellExchange}), PnL=${net:+0.00;-0.00}");
+            await _notifier.SendWarningAsync($"РАЗНОЖКА (UNWOUND)\n{sig.Symbol}\n{t.BuyExchange} -> {t.SellExchange}\nPnL: ${net:+0.00}");
         }
 
-        string key = $"{sig.Symbol}_{sig.BuyExchange}_{sig.SellExchange}";
+        string key = $"{sig.Symbol}_{t.BuyExchange}_{t.SellExchange}";
         _cooldowns[key] = DateTime.UtcNow;
     }
 
@@ -257,11 +271,25 @@ public class ExecutionBot : IBotController
         TotalPnL = _totalPnl
     });
 
+
+    /// <summary>
+    /// Проверяет наличие API-ключа для биржи в конфигурации.
+    /// Проверяется только наличие (не пустая строка), валидность ключа не проверяется.
+    /// </summary>
+    private bool HasApiKey(string exchange)
+    {
+        if (_config.ApiKeys == null) return false;
+        if (!_config.ApiKeys.TryGetValue(exchange, out var keyConfig)) return false;
+        return !string.IsNullOrWhiteSpace(keyConfig?.Key);
+    }
+
     private class ActiveTrade
     {
         public TradeSignal Signal = new TradeSignal();
         public OrderHandle BuyLeg = new OrderHandle();
         public OrderHandle SellLeg = new OrderHandle();
+        public string BuyExchange = "";    // РЕАЛЬНАЯ биржа покупки (не из сигнала)
+        public string SellExchange = "";   // РЕАЛЬНАЯ биржа продажи (не из сигнала)
         public decimal Qty;
         public DateTime StartUtc;
         public decimal LiveBuyPrice;

@@ -18,9 +18,9 @@
   "outputFolder": "monitor_output",
   "settings": {
     "tradeAmount": 150.0,
-    "minEdgePct": 0.25,
-    "fillTimeoutSeconds": 15,
-    "maxConcurrentPositions": 3,
+    "minEdgePct": 0.20,
+    "fillTimeoutSeconds": 5,
+    "maxConcurrentPositions": 5,
     "zScoreThreshold": 2.0,
     "minDeviationPct": 0.15,
     "xSpreadThreshold": -0.25,
@@ -56,12 +56,12 @@
       "secret": ""
     },
     "Bybit": {
-      "key": "",
-      "secret": ""
+      "key": "BYBIT",
+      "secret": "AAA"
     },
     "BingX": {
-      "key": "",
-      "secret": ""
+      "key": "BINGX",
+      "secret": "BBB"
     },
     "GateIo": {
       "key": "",
