@@ -38,6 +38,22 @@ public class BotConfig
     [JsonPropertyName("apiKeys")]
     public Dictionary<string, ApiKeyConfig> ApiKeys { get; set; } = new();
 
+    [JsonPropertyName("rebalance")]
+    public RebalanceConfig Rebalance { get; set; } = new();
+
+    [JsonPropertyName("virtualBalances")]
+    public VirtualBalanceConfig VirtualBalances { get; set; } = new();
+
+    [JsonPropertyName("tradingEnabled")]
+    public Dictionary<string, bool> TradingEnabled { get; set; } = new()
+    {
+        ["Mexc"] = false,
+        ["BingX"] = false,
+        ["Bybit"] = false,
+        ["Bitget"] = false,
+        ["GateIo"] = false
+    };
+
     // Получить список бирж (имена)
     public List<string> GetExchangeNames() => Exchanges.Keys.ToList();
 
@@ -141,3 +157,62 @@ public class ApiKeyConfig
     [JsonPropertyName("secret")]
     public string Secret { get; set; } = "";
 }
+
+public class VirtualBalanceConfig
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = false;
+
+    [JsonPropertyName("exchanges")]
+    public Dictionary<string, Dictionary<string, decimal>> Exchanges { get; set; } = new();
+}
+
+public class RebalanceConfig
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    [JsonPropertyName("checkIntervalMinutes")]
+    public int CheckIntervalMinutes { get; set; } = 10;
+
+    [JsonPropertyName("disbalanceThresholdPct")]
+    public decimal DisbalanceThresholdPct { get; set; } = 30;
+
+    [JsonPropertyName("criticalThresholdPct")]
+    public decimal CriticalThresholdPct { get; set; } = 50;
+
+    [JsonPropertyName("minUsdtBalance")]
+    public decimal MinUsdtBalance { get; set; } = 100;
+
+    [JsonPropertyName("maxUsdtBalance")]
+    public decimal MaxUsdtBalance { get; set; } = 300;
+
+    [JsonPropertyName("minBalancePerCoinUsd")]
+    public decimal MinBalancePerCoinUsd { get; set; } = 50;
+
+    [JsonPropertyName("targetUsdtAllocationPct")]
+    public decimal TargetUsdtAllocationPct { get; set; } = 40;
+
+    [JsonPropertyName("targetCoinsAllocationPct")]
+    public decimal TargetCoinsAllocationPct { get; set; } = 60;
+
+    [JsonPropertyName("pauseTradingDuringRebalance")]
+    public bool PauseTradingDuringRebalance { get; set; } = true;
+
+    [JsonPropertyName("maxRebalanceTradesPerCycle")]
+    public int MaxRebalanceTradesPerCycle { get; set; } = 5;
+
+    [JsonPropertyName("cooldownAfterRebalanceMinutes")]
+    public int CooldownAfterRebalanceMinutes { get; set; } = 10;
+
+    [JsonPropertyName("interExchangeTransferEnabled")]
+    public bool InterExchangeTransferEnabled { get; set; } = false;
+
+    [JsonPropertyName("coinsToHold")]
+    public List<string> CoinsToHold { get; set; } = new()
+    {
+        "BTC", "ETH", "SOL", "ADA", "DOT", "AVAX", "LINK", "UNI", "AAVE", "NEAR",
+        "FLOKI", "PEPE", "POL", "WIF"
+    };
+}
+

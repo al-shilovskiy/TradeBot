@@ -1,4 +1,5 @@
 {
+  "version": "1.2.0",
   "mode": "paper",
   "exchanges": {
     "Mexc": {
@@ -12,8 +13,14 @@
     },
     "Bitget": {
       "symbols": [ "BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LINK", "DOT", "AVAX", "NEAR", "POL", "LTC", "BCH", "ETC", "FIL", "ARB", "OP", "SUI", "APT", "ATOM", "TRX", "ICP", "HBAR", "UNI", "AAVE", "SNX", "CRV", "LDO", "GMX", "DYDX", "PENDLE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI" ]
-    },
-    "KuCoin": { "symbols": [ "BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LINK", "DOT", "AVAX", "NEAR" ] }
+    }
+  },
+  "tradingEnabled": {
+    "Mexc": false,
+    "BingX": true,
+    "Bybit": true,
+    "Bitget": false,
+    "GateIo": false
   },
   "outputFolder": "monitor_output",
   "settings": {
@@ -21,6 +28,7 @@
     "minEdgePct": 0.20,
     "fillTimeoutSeconds": 5,
     "maxConcurrentPositions": 5,
+    "cooldownMinutes": 1,
     "zScoreThreshold": 2.0,
     "minDeviationPct": 0.15,
     "xSpreadThreshold": -0.25,
@@ -37,9 +45,106 @@
     "BingX": 50,
     "Bybit": 50,
     "Bitget": 500,
-    "GateIo": 1000,
-    "HTX": 99,
-    "KuCoin": 99
+    "GateIo": 2000
+  },
+  "rebalance": {
+    "enabled": true,
+    "checkIntervalMinutes": 10,
+    "disbalanceThresholdPct": 30,
+    "criticalThresholdPct": 50,
+    "minUsdtBalance": 100,
+    "maxUsdtBalance": 300,
+    "minBalancePerCoinUsd": 50,
+    "targetUsdtAllocationPct": 40,
+    "targetCoinsAllocationPct": 60,
+    "pauseTradingDuringRebalance": true,
+    "maxRebalanceTradesPerCycle": 5,
+    "cooldownAfterRebalanceMinutes": 10,
+    "interExchangeTransferEnabled": false,
+    "coinsToHold": [ "BTC", "ETH", "SOL", "ADA", "DOT", "AVAX", "LINK", "UNI", "AAVE", "NEAR", "FLOKI", "PEPE", "POL", "WIF" ]
+  },
+  "virtualBalances": {
+    "enabled": true,
+    "exchanges": {
+      "Bybit": {
+        "USDT": 500,
+        "BTC": 0.005,
+        "ETH": 0.1,
+        "SOL": 2,
+        "XRP": 50,
+        "ADA": 100,
+        "DOGE": 500,
+        "LINK": 5,
+        "DOT": 10,
+        "AVAX": 5,
+        "NEAR": 20,
+        "POL": 100,
+        "LTC": 1,
+        "BCH": 0.5,
+        "ETC": 5,
+        "FIL": 20,
+        "ARB": 50,
+        "OP": 20,
+        "SUI": 50,
+        "APT": 10,
+        "ATOM": 10,
+        "TRX": 100,
+        "ICP": 5,
+        "HBAR": 100,
+        "UNI": 10,
+        "AAVE": 1,
+        "SNX": 50,
+        "CRV": 50,
+        "LDO": 50,
+        "GMX": 2,
+        "DYDX": 20,
+        "PENDLE": 50,
+        "SHIB": 5000000,
+        "PEPE": 50000000,
+        "WIF": 100,
+        "BONK": 50000000,
+        "FLOKI": 50000000
+      },
+      "BingX": {
+        "USDT": 500,
+        "BTC": 0.005,
+        "ETH": 0.1,
+        "SOL": 2,
+        "XRP": 50,
+        "ADA": 100,
+        "DOGE": 500,
+        "LINK": 5,
+        "DOT": 10,
+        "AVAX": 5,
+        "NEAR": 20,
+        "POL": 100,
+        "LTC": 1,
+        "BCH": 0.5,
+        "ETC": 5,
+        "FIL": 20,
+        "ARB": 50,
+        "OP": 20,
+        "SUI": 50,
+        "APT": 10,
+        "ATOM": 10,
+        "TRX": 100,
+        "ICP": 5,
+        "HBAR": 100,
+        "UNI": 10,
+        "AAVE": 1,
+        "SNX": 50,
+        "CRV": 50,
+        "LDO": 50,
+        "GMX": 2,
+        "DYDX": 20,
+        "PENDLE": 50,
+        "SHIB": 5000000,
+        "PEPE": 50000000,
+        "WIF": 100,
+        "BONK": 50000000,
+        "FLOKI": 50000000
+      }
+    }
   },
   "telegram": {
     "enabled": false,
@@ -56,22 +161,14 @@
       "secret": ""
     },
     "Bybit": {
-      "key": "BYBIT",
-      "secret": "AAA"
+      "key": "fake_key_for_paper",
+      "secret": "fake_secret"
     },
     "BingX": {
-      "key": "BINGX",
-      "secret": "BBB"
+      "key": "fake_key_for_paper",
+      "secret": "fake_secret"
     },
     "GateIo": {
-      "key": "",
-      "secret": ""
-    },
-    "HTX": {
-      "key": "",
-      "secret": ""
-    },
-    "KuCoin": {
       "key": "",
       "secret": ""
     }
