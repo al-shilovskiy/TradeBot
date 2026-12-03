@@ -1,9 +1,9 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: ExecutionBot.cs
-// Version: 1.2.0
+// Version: 1.2.4
 // Description: Модуль исполнения сделок. Фильтрация по API-ключам,
-//              поддержка виртуальных балансов и балансировщика.
+//              проверка балансов, поддержка виртуальных балансов.
 // ============================================================
 using System;
 using System.Collections.Generic;
@@ -29,7 +29,7 @@ public class ExecutionBot : IBotController
     private decimal _totalPnl;
     private bool _isTrading = true;
     private bool _isPaused;
-    private BalanceManager _balanceManager; // НЕ readonly — устанавливается через SetBalanceManager
+    private BalanceManager _balanceManager;
 
     public ExecutionBot(MarketDataEngine engine, IExchangeExecutor executor, INotificationService notifier, BotConfig config, string outputDir, BalanceManager balanceManager = null)
     {
@@ -43,10 +43,11 @@ public class ExecutionBot : IBotController
         var fs = new FileStream(_csvPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
         _csvWriter = new StreamWriter(fs, System.Text.Encoding.UTF8) { AutoFlush = true };
 
-        var tradable = _config.Exchanges.Keys
-            .Where(ex => IsTradable(ex))
-            .ToList();
-        ConsoleLogger.Info($"[ExecutionBot] Торгуемые биржи: {(tradable.Count > 0 ? string.Join(", ", tradable) : "НЕТ — торговля будет пропускаться")}");
+        var withKeys = _config.ApiKeys?
+            .Where(kvp => !string.IsNullOrWhiteSpace(kvp.Value?.Key))
+            .Select(kvp => kvp.Key)
+            .ToList() ?? new List<string>();
+        ConsoleLogger.Info($"[ExecutionBot] Биржи с API-ключами (торгуемые): {(withKeys.Count > 0 ? string.Join(", ", withKeys) : "НЕТ — торговля будет пропускаться")}");
     }
 
     public void SetBalanceManager(BalanceManager balanceManager)
@@ -103,8 +104,9 @@ public class ExecutionBot : IBotController
                 return;
             }
 
+            // === НОВАЯ ЛОГИКА: Фильтруем только биржи с API-ключами ===
             var tradableBooks = snapshot
-                .Where(s => IsTradable(s.Exchange))
+                .Where(s => HasApiKey(s.Exchange))
                 .ToList();
 
             if (tradableBooks.Count < 2)
@@ -114,12 +116,16 @@ public class ExecutionBot : IBotController
                 return;
             }
 
-            // Находим лучшую биржу для покупки и продажи среди торгуемых
+            // Находим лучшую биржу для покупки (минимальный Ask среди торгуемых)
             var buyBook = tradableBooks.OrderBy(s => s.Ask).First();
+            // Находим лучшую биржу для продажи (максимальный Bid среди торгуемых)
             var sellBook = tradableBooks.OrderByDescending(s => s.Bid).First();
 
             if (buyBook.Exchange == sellBook.Exchange)
+            {
+                // Нельзя торговать на одной бирже — нет спреда
                 return;
+            }
 
             decimal liveBuyPrice = buyBook.Ask;
             decimal liveSellPrice = sellBook.Bid;
@@ -128,19 +134,47 @@ public class ExecutionBot : IBotController
             if (liveEdge < _config.Settings.MinEdgePct)
             {
                 Interlocked.Increment(ref _stale);
-                ConsoleLogger.Debug($"- [{DateTime.UtcNow:HH:mm:ss:fff}] {sig.Symbol} STALE: сигнал edge={sig.EdgePct:F3}% -> edge между торгуемыми ({buyBook.Exchange}->{sellBook.Exchange})={liveEdge:F3}%");
+                ConsoleLogger.Debug($"- [{DateTime.UtcNow:HH:mm:ss:fff}] {sig.Symbol} STALE: сигнал edge={sig.EdgePct:F3}% -> edge между торгуемыми биржами ({buyBook.Exchange}->{sellBook.Exchange})={liveEdge:F3}%");
                 return;
             }
+            // ==========================================================
 
-            // === Проверка достаточности виртуального/реального баланса ===
+            // === Проверка достаточности балансов на обеих биржах ===
+            decimal actualTradeAmount = _config.Settings.TradeAmount;
+            decimal minTradeAmount = 10m;
+
             if (_balanceManager != null)
             {
-                bool hasFunds = await _balanceManager.CheckFundsAsync(buyBook.Exchange, sig.Symbol, _config.Settings.TradeAmount);
-                if (!hasFunds)
+                // 1. Проверяем USDT на бирже покупки
+                var buyBalances = await _balanceManager.GetBalancesAsync(buyBook.Exchange);
+                if (buyBalances != null && buyBalances.TryGetValue("USDT", out var availableUsdt))
                 {
-                    Interlocked.Increment(ref _skippedNoFunds);
-                    ConsoleLogger.Debug($"[ExecBot] Пропуск {sig.Symbol}: недостаточно средств на {buyBook.Exchange}");
-                    return;
+                    if (availableUsdt < minTradeAmount)
+                    {
+                        ConsoleLogger.Debug($"[ExecBot] Пропуск {sig.Symbol}: критически мало USDT на {buyBook.Exchange} ({availableUsdt:F2} < {minTradeAmount})");
+                        Interlocked.Increment(ref _skippedNoFunds);
+                        return;
+                    }
+
+                    // Динамически уменьшаем объём сделки
+                    if (availableUsdt < actualTradeAmount)
+                    {
+                        actualTradeAmount = availableUsdt * 0.95m;
+                        ConsoleLogger.Info($"[ExecBot] {sig.Symbol}: объём сделки уменьшен с ${_config.Settings.TradeAmount} до ${actualTradeAmount:F2} (доступно {availableUsdt:F2} USDT на {buyBook.Exchange})");
+                    }
+                }
+
+                // 2. Проверяем монету на бирже продажи
+                decimal requiredQty = actualTradeAmount / liveBuyPrice;
+                var sellBalances = await _balanceManager.GetBalancesAsync(sellBook.Exchange);
+                if (sellBalances != null && sellBalances.TryGetValue(sig.Symbol, out var availableCoin))
+                {
+                    if (availableCoin < requiredQty)
+                    {
+                        ConsoleLogger.Debug($"[ExecBot] Пропуск {sig.Symbol}: недостаточно {sig.Symbol} на {sellBook.Exchange} ({availableCoin:F6} < {requiredQty:F6})");
+                        Interlocked.Increment(ref _skippedNoFunds);
+                        return;
+                    }
                 }
             }
 
@@ -149,7 +183,7 @@ public class ExecutionBot : IBotController
             if (_trades.Count >= _config.Settings.MaxConcurrentPositions) return;
             if (_cooldowns.TryGetValue(key, out var cd) && (DateTime.UtcNow - cd).TotalMinutes < CooldownMinutes) return;
 
-            decimal qty = _config.Settings.TradeAmount / liveBuyPrice;
+            decimal qty = actualTradeAmount / liveBuyPrice;
 
             var buyLeg = await _executor.PlaceLimitOrder(buyBook.Exchange, sig.Symbol, OrderSide.Buy, liveBuyPrice, qty);
             var sellLeg = await _executor.PlaceLimitOrder(sellBook.Exchange, sig.Symbol, OrderSide.Sell, liveSellPrice, qty);
@@ -254,7 +288,7 @@ public class ExecutionBot : IBotController
         if (status == "FILLED")
         {
             ConsoleLogger.Success($"+ [{DateTime.UtcNow:HH:mm:ss}] {t.Signal.Symbol} {t.BuyExchange}->{t.SellExchange} liveEdge={t.LiveEdge:F2}% PnL=${net:+0.00;-0.00} ({netPct:+0.000}%)");
-            await _notifier.SendInfoAsync($"Сделка FILLED\n{t.Signal.Symbol}\n{t.BuyExchange} -> {t.SellExchange}\nEdge: {t.LiveEdge:F2}%\nPnL: ${net:+0.00}");
+            await _notifier.SendInfoAsync($"Сделка FILLED| {t.Signal.Symbol}| {t.BuyExchange} -> {t.SellExchange}| Edge: {t.LiveEdge:F2}%| PnL: ${net:+0.00}");
         }
         else if (status == "ONE_LEG_UNWOUND")
         {
@@ -285,28 +319,14 @@ public class ExecutionBot : IBotController
     });
 
     /// <summary>
-    /// Проверяет, можно ли торговать на бирже.
-    /// Учитывает явный флаг tradingEnabled из конфига.
-    /// Наличие API-ключа тоже проверяется (для live-режима).
+    /// Проверяет наличие API-ключа для биржи в конфигурации.
+    /// Проверяется только наличие (не пустая строка), валидность ключа не проверяется.
     /// </summary>
-    private bool IsTradable(string exchange)
+    private bool HasApiKey(string exchange)
     {
-        // 1. Проверяем явный флаг торговли
-        if (_config.TradingEnabled != null && _config.TradingEnabled.TryGetValue(exchange, out var enabled))
-        {
-            if (!enabled) return false;
-        }
-
-        // 2. В live-режиме дополнительно проверяем наличие ключа
-        if (_config.Mode.Equals("live", StringComparison.OrdinalIgnoreCase))
-        {
-            if (_config.ApiKeys == null) return false;
-            if (!_config.ApiKeys.TryGetValue(exchange, out var keyConfig)) return false;
-            return !string.IsNullOrWhiteSpace(keyConfig?.Key);
-        }
-
-        // 3. В paper-режиме достаточно флага tradingEnabled
-        return true;
+        if (_config.ApiKeys == null) return false;
+        if (!_config.ApiKeys.TryGetValue(exchange, out var keyConfig)) return false;
+        return !string.IsNullOrWhiteSpace(keyConfig?.Key);
     }
 
     private class ActiveTrade

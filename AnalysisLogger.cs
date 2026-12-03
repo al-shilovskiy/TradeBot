@@ -1,26 +1,27 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: AnalysisLogger.cs
-// Version: 1.0.0
-// Description: 
+// Version: 1.3.0
+// Description: Модуль логирования анализа рынка.
+//              Записывает heartbeat, сигналы и цены для анализа mean reversion.
 // ============================================================
-
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using TradeBot.Core;
 
 public class AnalysisLogger
 {
     private readonly MarketDataEngine _engine;
     private readonly BotConfig _config;
     private readonly string _csvPath;
-    private readonly Dictionary<string, DateTime> _lastWrite = new();
+    private StreamWriter _writer;
     private readonly SemaphoreSlim _lock = new SemaphoreSlim(1, 1);
-
-    private DateTime _lastHeartbeat = DateTime.MinValue;
+    private int _heartbeatCounter = 0;
+    private const int HeartbeatInterval = 300; // каждые 5 минут (300 секунд)
 
     public AnalysisLogger(MarketDataEngine engine, BotConfig config, string outputDir)
     {
@@ -28,21 +29,14 @@ public class AnalysisLogger
         _config = config;
         Directory.CreateDirectory(outputDir);
         _csvPath = Path.Combine(outputDir, $"analysis_log_{DateTime.Now:yyyyMMdd_HHmmss}.csv");
-
-        _engine.OnArbSignal += OnSignal;
     }
 
     public async Task InitHeaderAsync(CancellationToken ct)
     {
-        var header = "Timestamp;EventType;Symbol;SignalExchange;Direction;ZScore_Signal;" +
-                     "ZScore_Bybit;ZScore_Mexc;ZScore_Bitget;ZScore_OKX;ZScore_BingX;" +
-                     "Price_Bybit;Spread_Bybit;BidQty_Bybit;AskQty_Bybit;" +
-                     "Price_Mexc;Spread_Mexc;BidQty_Mexc;AskQty_Mexc;" +
-                     "Price_Bitget;Spread_Bitget;BidQty_Bitget;AskQty_Bitget;" +
-                     "Price_OKX;Spread_OKX;BidQty_OKX;AskQty_OKX;" +
-                     "Price_BingX;Spread_BingX;BidQty_BingX;AskQty_BingX;" +
-                     "BestBid_All;BestAsk_All;CrossExchangeSpread";
-        await File.WriteAllTextAsync(_csvPath, header + "\r\n", ct);
+        var fs = new FileStream(_csvPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+        _writer = new StreamWriter(fs, System.Text.Encoding.UTF8) { AutoFlush = true };
+        await _writer.WriteLineAsync("Timestamp;EventType;Symbol;SignalExchange;Direction;Price_Signal;Avg_Price_Others;Deviation_Pct;Lived_Seconds");
+        ConsoleLogger.Info($"[AnalysisLogger] Запущен. Файл: {_csvPath}");
     }
 
     public async Task RunAsync(CancellationToken ct)
@@ -51,12 +45,15 @@ public class AnalysisLogger
         {
             while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(5000, ct);
-
-                if ((DateTime.UtcNow - _lastHeartbeat).TotalSeconds >= _config.Settings.HeartbeatIntervalSeconds)
+                try
                 {
-                    await WriteHeartbeatAsync(ct);
-                    _lastHeartbeat = DateTime.UtcNow;
+                    await Task.Delay(1000, ct);
+                    await LogAnalysisAsync(ct);
+                }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
+                {
+                    ConsoleLogger.Error($"[AnalysisLogger Error] {ex.Message}");
                 }
             }
         }
@@ -64,93 +61,205 @@ public class AnalysisLogger
         {
             ConsoleLogger.Info("[AnalysisLogger] Остановлен.");
         }
-    }
-
-    private async void OnSignal(ArbSignal signal)
-    {
-        try
+        finally
         {
-            string key = $"{signal.Symbol}_{signal.Exchange}_{signal.Direction}";
-            var now = DateTime.UtcNow;
-            if (_lastWrite.TryGetValue(key, out var lastTime) && (now - lastTime).TotalSeconds < _config.Settings.DedupSeconds)
-                return;
-            _lastWrite[key] = now;
-
-            await WriteFullSnapshotAsync(signal, "S", ct: CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            ConsoleLogger.Error($"[AnalysisLogger ERROR] Ошибка в OnSignal: {ex.Message}");
+            try
+            {
+                if (_writer != null)
+                {
+                    await _writer.FlushAsync();
+                    _writer.Dispose();
+                }
+            }
+            catch { }
         }
     }
 
-    private async Task WriteHeartbeatAsync(CancellationToken ct)
+    private async Task LogAnalysisAsync(CancellationToken ct)
     {
-        var symbol = _engine.AvailableSymbols.FirstOrDefault();
-        if (symbol == null) return;
-        await WriteFullSnapshotAsync(null, "H", symbolOverride: symbol, ct: ct);
-    }
+        if (!_engine.IsReady) return;
 
-    private async Task WriteFullSnapshotAsync(ArbSignal? signal, string eventType, string? symbolOverride = null, CancellationToken ct = default)
-    {
-        string symbol = signal?.Symbol ?? symbolOverride ?? "";
-        if (string.IsNullOrEmpty(symbol)) return;
+        _heartbeatCounter++;
 
-        await _lock.WaitAsync();
-        try
+        foreach (var symbol in _engine.AvailableSymbols)
         {
             var snapshot = _engine.GetMarketSnapshot(symbol);
-            if (snapshot == null || snapshot.Count == 0) return;
+            if (snapshot == null || snapshot.Count < _config.Settings.MinExchangesPerSymbol) continue;
 
             var prices = snapshot.Select(s => s.Price).ToList();
             decimal median = Median(prices);
             decimal stdDev = StdDev(prices, median);
 
-            var zScores = new Dictionary<string, decimal>();
+            if (stdDev == 0) continue;
+
+            // Heartbeat для BTC каждые 5 минут
+            if (symbol == "BTC" && _heartbeatCounter % HeartbeatInterval == 0)
+            {
+                await WriteHeartbeatAsync(ct, symbol, snapshot);
+            }
+
+            // Проверяем аномалии
             foreach (var s in snapshot)
             {
-                zScores[s.Exchange] = stdDev > 0 ? (s.Price - median) / stdDev : 0;
-            }
+                decimal z = (s.Price - median) / stdDev;
+                string emaKey = $"{symbol}_{s.Exchange}";
 
-            decimal bestBid = snapshot.Max(s => s.Bid);
-            decimal bestAsk = snapshot.Min(s => s.Ask);
-            decimal crossSpread = bestAsk > 0 ? ((bestAsk - bestBid) / bestBid) * 100m : 0;
+                if (!_emaZ.ContainsKey(emaKey))
+                    _emaZ[emaKey] = z;
 
-            var line = $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff};{eventType};{symbol};" +
-                       $"{signal?.Exchange ?? "-"};{(signal?.Direction == "OVERPRICED" ? "O" : signal?.Direction == "UNDERPRICED" ? "U" : "-")};" +
-                       $"{signal?.ZScore.ToString("F2") ?? "-"};";
+                decimal ema = _emaZ[emaKey];
+                _emaZ[emaKey] = ema + _config.Settings.EmaAlpha * (z - ema);
 
-            foreach (var ex in _engine.ConfiguredExchanges)
-            {
-                var book = snapshot.FirstOrDefault(s => s.Exchange == ex);
-                if (book != null)
+                decimal zNorm = z - ema;
+                decimal devPct = ((s.Price - median) / median) * 100m;
+
+                if (Math.Abs(zNorm) >= _config.Settings.ZScoreThreshold && Math.Abs(devPct) >= _config.Settings.MinDeviationPct)
                 {
-                    decimal spread = book.Ask > 0 ? ((book.Ask - book.Bid) / book.Bid) * 100m : 0;
-                    line += $"{book.Price:F4};{spread:F3};{book.BidQty:F1};{book.AskQty:F1};";
-                }
-                else
-                {
-                    line += "N/A;N/A;N/A;N/A;";
+                    string dir = zNorm > 0 ? "O" : "U";
+                    string sigKey = $"{symbol}_{s.Exchange}_{dir}";
+
+                    if (!_liveSignals.ContainsKey(sigKey))
+                    {
+                        _liveSignals[sigKey] = DateTime.UtcNow;
+                        await LogSignalOpenAsync(ct, symbol, s.Exchange, dir, z, zNorm, devPct);
+                    }
                 }
             }
+        }
 
-            line += $"{bestBid:F4};{bestAsk:F4};{crossSpread:F3}";
+        // Проверяем закрытие сигналов
+        await CheckSignalCloseAsync(ct);
+    }
 
-            await File.AppendAllTextAsync(_csvPath, line + "\r\n", ct);
+    private readonly Dictionary<string, decimal> _emaZ = new();
+    private readonly Dictionary<string, DateTime> _liveSignals = new();
 
-            if (eventType == "S" && signal != null)
-            {
-                ConsoleLogger.Debug($"?? [{DateTime.UtcNow:HH:mm:ss}] {symbol} {signal.Exchange} {(signal.ZScore > 0 ? "O" : "U")} Z={signal.ZScore:F2} XS={(crossSpread < -0.25m ? "ARB" : "-")}");
-                // Info
-            }
+    private async Task WriteHeartbeatAsync(CancellationToken ct, string symbol, List<ExchangeBookData> snapshot)
+    {        
+        try
+        {
+            var btcBook = snapshot.FirstOrDefault(s => s.Exchange == "Bybit");
+            if (btcBook == null) return;
+
+            var line = $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff};H;{symbol};-;-;{btcBook.Price:F2};0;0;0";
+
+            await _lock.WaitAsync(ct);
+            try { await _writer.WriteLineAsync(line); }
+            finally { _lock.Release(); }
         }
         catch (Exception ex)
         {
-            ConsoleLogger.Error($"[AnalysisLogger Error] {ex.Message}");
+            ConsoleLogger.Error($"[AnalysisLogger] Ошибка в WriteHeartbeatAsync: {ex.Message}");
         }
-        finally
+    }
+
+    private async Task LogSignalOpenAsync(CancellationToken ct, string symbol, string exchange, string direction, decimal zScore, decimal zNorm, decimal devPct)
+    {
+        try
         {
-            _lock.Release();
+            var snapshot = _engine.GetMarketSnapshot(symbol);
+            if (snapshot == null || snapshot.Count == 0) return;
+
+            var signalBook = snapshot.FirstOrDefault(s => s.Exchange == exchange);
+            if (signalBook == null) return;
+
+            decimal signalPrice = direction == "O" ? signalBook.Ask : signalBook.Bid;
+
+            var otherBooks = snapshot.Where(s => s.Exchange != exchange).ToList();
+            if (otherBooks.Count == 0) return;
+
+            decimal avgPrice = otherBooks.Average(s => direction == "O" ? s.Ask : s.Bid);
+            decimal deviationPct = ((signalPrice - avgPrice) / avgPrice) * 100m;
+
+            var line = $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff};S;{symbol};{exchange};{direction};" +
+                       $"{signalPrice:F6};{avgPrice:F6};{deviationPct:+0.000;-0.000};0";
+
+            await _lock.WaitAsync(ct);
+            try { await _writer.WriteLineAsync(line); }
+            finally { _lock.Release(); }
+        }
+        catch (Exception ex)
+        {
+            ConsoleLogger.Error($"[AnalysisLogger] Ошибка в LogSignalOpenAsync: {ex.Message}");
+        }
+    }
+
+    private async Task CheckSignalCloseAsync(CancellationToken ct)
+    {
+        decimal closeThreshold = _config.Settings.ZScoreThreshold - 0.5m;
+        var deadKeys = new List<string>();
+
+        foreach (var kvp in _liveSignals)
+        {
+            if (!kvp.Key.Contains('_')) continue;
+
+            var parts = kvp.Key.Split('_');
+            if (parts.Length < 3) continue;
+
+            string sigSymbol = parts[0];
+            string sigEx = parts[1];
+            string sigDir = parts[2];
+
+            var snapshot = _engine.GetMarketSnapshot(sigSymbol);
+            if (snapshot == null) continue;
+
+            var sigBook = snapshot.FirstOrDefault(s => s.Exchange == sigEx);
+            if (sigBook == null) continue;
+
+            var prices = snapshot.Select(s => s.Price).ToList();
+            decimal median = Median(prices);
+            decimal stdDev = StdDev(prices, median);
+
+            if (stdDev == 0) continue;
+
+            decimal z = (sigBook.Price - median) / stdDev;
+            string emaKey = $"{sigSymbol}_{sigEx}";
+
+            if (!_emaZ.ContainsKey(emaKey)) continue;
+
+            decimal ema = _emaZ[emaKey];
+            decimal zNorm = z - ema;
+
+            if (Math.Abs(zNorm) < closeThreshold)
+            {
+                deadKeys.Add(kvp.Key);
+                var dur = (DateTime.UtcNow - kvp.Value).TotalSeconds;
+
+                await LogSignalCloseAsync(ct, sigSymbol, sigEx, sigDir, (int)dur);
+            }
+        }
+
+        foreach (var k in deadKeys) _liveSignals.Remove(k);
+    }
+
+    private async Task LogSignalCloseAsync(CancellationToken ct, string symbol, string exchange, string direction, int livedSeconds)
+    {
+        try
+        {
+            var snapshot = _engine.GetMarketSnapshot(symbol);
+            if (snapshot == null || snapshot.Count == 0) return;
+
+            var signalBook = snapshot.FirstOrDefault(s => s.Exchange == exchange);
+            if (signalBook == null) return;
+
+            decimal signalPrice = direction == "O" ? signalBook.Ask : signalBook.Bid;
+
+            var otherBooks = snapshot.Where(s => s.Exchange != exchange).ToList();
+            if (otherBooks.Count == 0) return;
+
+            decimal avgPrice = otherBooks.Average(s => direction == "O" ? s.Ask : s.Bid);
+            decimal deviationPct = ((signalPrice - avgPrice) / avgPrice) * 100m;
+
+            var line = $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss.fff};C;{symbol};{exchange};{direction};" +
+                       $"{signalPrice:F6};{avgPrice:F6};{deviationPct:+0.000;-0.000};{livedSeconds}";
+
+            await _lock.WaitAsync(ct);
+            try { await _writer.WriteLineAsync(line); }
+            finally { _lock.Release(); }
+        }
+        catch (Exception ex)
+        {
+            ConsoleLogger.Error($"[AnalysisLogger] Ошибка в LogSignalCloseAsync: {ex.Message}");
         }
     }
 
@@ -161,8 +270,10 @@ public class AnalysisLogger
         return s.Count % 2 == 0 ? (s[m - 1] + s[m]) / 2m : s[m];
     }
 
-    private static decimal StdDev(List<decimal> v, decimal median)
+    private static decimal StdDev(List<decimal> v, decimal mean)
     {
-        return (decimal)Math.Sqrt((double)(v.Sum(x => (x - median) * (x - median)) / v.Count));
+        if (v.Count < 2) return 0;
+        decimal sum = v.Sum(x => (x - mean) * (x - mean));
+        return (decimal)Math.Sqrt((double)(sum / (v.Count - 1)));
     }
 }

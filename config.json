@@ -1,5 +1,5 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.2",
   "mode": "paper",
   "exchanges": {
     "Mexc": {
@@ -61,7 +61,8 @@
     "maxRebalanceTradesPerCycle": 5,
     "cooldownAfterRebalanceMinutes": 10,
     "interExchangeTransferEnabled": false,
-    "coinsToHold": [ "BTC", "ETH", "SOL", "ADA", "DOT", "AVAX", "LINK", "UNI", "AAVE", "NEAR", "FLOKI", "PEPE", "POL", "WIF" ]
+    "coinsToHold": [ "BTC", "ETH", "SOL", "ADA", "DOT", "AVAX", "LINK", "UNI", "AAVE", "NEAR", "FLOKI", "PEPE", "POL", "WIF" ],
+    "logBalancesToFile": true
   },
   "virtualBalances": {
     "enabled": true,

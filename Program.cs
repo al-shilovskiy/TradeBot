@@ -1,7 +1,7 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: Program.cs
-// Version: 1.2.0
+// Version: 1.2.2
 // Description: Точка входа приложения. Инициализация и запуск всех модулей бота.
 // ============================================================
 using CryptoClients.Net;
@@ -21,7 +21,6 @@ class Program
         ConsoleLogger.CurrentLevel = LogLevel.Info;
         ConsoleLogger.Info("=== TradeBot: Z-Score Monitor + Execution + Telegram ===\n");
 
-        // === Глобальная защита от необработанных исключений ===
         AppDomain.CurrentDomain.UnhandledException += (sender, args) =>
         {
             var ex = args.ExceptionObject as Exception;
@@ -35,7 +34,6 @@ class Program
             args.SetObserved();
         };
 
-        // === Загрузка конфигурации ===
         string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
         BotConfig config;
         try
@@ -65,12 +63,11 @@ class Program
         using var provider = services.BuildServiceProvider();
         var factory = provider.GetRequiredService<IExchangeOrderBookFactory>();
 
-        // === Уведомления ===
         INotificationService notifier = config.Telegram.Enabled && !string.IsNullOrEmpty(config.Telegram.BotToken)
             ? new TelegramNotificationService(config)
             : (INotificationService)new ConsoleNotificationService();
 
-        // === Модули (правильный порядок создания!) ===
+        // === Правильный порядок создания модулей ===
         // 1. DataEngine
         var dataEngine = new MarketDataEngine(factory, config);
 
@@ -101,7 +98,6 @@ class Program
         var monitor = new SignalMonitor(dataEngine, outputDir);
         var analysisLogger = new AnalysisLogger(dataEngine, config, outputDir);
         var latencyTester = new LatencyTester(outputDir, config.Settings.LatencyIntervalSeconds);
-        var makerSimulator = new MakerSimulator(dataEngine, outputDir);
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>

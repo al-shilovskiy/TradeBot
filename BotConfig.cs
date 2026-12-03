@@ -48,8 +48,8 @@ public class BotConfig
     public Dictionary<string, bool> TradingEnabled { get; set; } = new()
     {
         ["Mexc"] = false,
-        ["BingX"] = false,
-        ["Bybit"] = false,
+        ["BingX"] = true,
+        ["Bybit"] = true,
         ["Bitget"] = false,
         ["GateIo"] = false
     };
@@ -158,15 +158,6 @@ public class ApiKeyConfig
     public string Secret { get; set; } = "";
 }
 
-public class VirtualBalanceConfig
-{
-    [JsonPropertyName("enabled")]
-    public bool Enabled { get; set; } = false;
-
-    [JsonPropertyName("exchanges")]
-    public Dictionary<string, Dictionary<string, decimal>> Exchanges { get; set; } = new();
-}
-
 public class RebalanceConfig
 {
     [JsonPropertyName("enabled")]
@@ -214,5 +205,17 @@ public class RebalanceConfig
         "BTC", "ETH", "SOL", "ADA", "DOT", "AVAX", "LINK", "UNI", "AAVE", "NEAR",
         "FLOKI", "PEPE", "POL", "WIF"
     };
+
+    [JsonPropertyName("logBalancesToFile")]
+    public bool LogBalancesToFile { get; set; } = false;
+}
+
+public class VirtualBalanceConfig
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = false;
+
+    [JsonPropertyName("exchanges")]
+    public Dictionary<string, Dictionary<string, decimal>> Exchanges { get; set; } = new();
 }
 

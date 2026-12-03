@@ -84,7 +84,7 @@ public class LatencyTester
                     await Task.Delay(200, ct);
                 }
 
-                ConsoleLogger.Info($"[{DateTime.UtcNow:HH:mm:ss}] ======================== Замер завершен. Следующий через {_intervalSeconds} сек... ========================");
+                ConsoleLogger.Info($"[{DateTime.UtcNow:HH:mm:ss}] === {_intervalSeconds} сек.");
                 await Task.Delay(_intervalSeconds * 1000, ct);
             }
         }
