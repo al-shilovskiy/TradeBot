@@ -1,11 +1,12 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: BalanceManager.cs
-// Version: 1.2.4
-// Description: Модуль балансировки портфеля. Поддержка двух режимов:
-//              "реальный" (через API биржи) и "виртуальный" (через VirtualBalanceManager).
-//              Ребалансировка выполняется ВНУТРИ каждой биржи (продажа/покупка монет),
-//              без межбиржевых переводов.
+// Version: 1.4.0
+// Description: Модуль балансировки портфеля.
+//              - Атомарные операции через TryExecuteBatch
+//              - Реальные комиссии из конфига (exchangeFees)
+//              - Отложенные ордера (опционально, через enablePendingRebalance)
+//              - Поддержка виртуальных балансов
 // ============================================================
 using System;
 using System.Collections.Generic;
@@ -33,6 +34,10 @@ public class BalanceManager
     private BalanceSessionStatistics _sessionStats;
     private readonly string _balanceLogPath;
     private readonly bool _logBalancesToFile;
+
+    // Отложенные ордера на балансировку
+    private readonly List<PendingRebalanceOrder> _pendingOrders = new();
+    private readonly object _pendingOrdersLock = new object();
 
     public BalanceManager(
         IExchangeExecutor executor,
@@ -77,14 +82,42 @@ public class BalanceManager
         ConsoleLogger.Info($"[BalanceManager] Мин. USDT: {_rebalanceConfig.MinUsdtBalance}, макс. USDT: {_rebalanceConfig.MaxUsdtBalance}");
         ConsoleLogger.Info($"[BalanceManager] Мин. баланс монеты: ${_rebalanceConfig.MinBalancePerCoinUsd}");
 
+        if (_rebalanceConfig.MinProfitForRebalancePct > 0)
+        {
+            ConsoleLogger.Info($"[BalanceManager] Мин. прибыль для ребаланса: {_rebalanceConfig.MinProfitForRebalancePct}%");
+        }
+
+        var pendingStatus = _rebalanceConfig.EnablePendingRebalance ? "ВКЛЮЧЕНЫ" : "ВЫКЛЮЧЕНЫ";
+        ConsoleLogger.Info($"[BalanceManager] Отложенные ордера: {pendingStatus}");
+
+        // Логируем реальные комиссии
+        if (_config.ExchangeFees != null && _config.ExchangeFees.Count > 0)
+        {
+            foreach (var kvp in _config.ExchangeFees)
+            {
+                ConsoleLogger.Info($"[BalanceManager] Комиссии {kvp.Key}: maker={kvp.Value.Maker * 100:F3}%, taker={kvp.Value.Taker * 100:F3}%");
+            }
+        }
+
         await TakeSnapshotAsync("START");
 
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                await Task.Delay(_rebalanceConfig.CheckIntervalMinutes * 60 * 1000, ct);
-                await CheckAndRebalanceAsync();
+                await Task.Delay(1000, ct);
+
+                // Проверяем отложенные ордера только если они включены
+                if (_rebalanceConfig.EnablePendingRebalance)
+                {
+                    await CheckPendingOrdersAsync();
+                }
+
+                // Периодическая проверка балансов
+                if ((DateTime.UtcNow - _lastRebalanceTime).TotalMinutes >= _rebalanceConfig.CheckIntervalMinutes)
+                {
+                    await CheckAndRebalanceAsync();
+                }
             }
         }
         catch (OperationCanceledException)
@@ -93,9 +126,6 @@ public class BalanceManager
         }
     }
 
-    /// <summary>
-    /// Проверка USDT на бирже покупки (вызывается из ExecutionBot.OnTradeSignal).
-    /// </summary>
     public async Task<bool> CheckFundsAsync(string exchange, string symbol, decimal requiredUsd)
     {
         if (!_rebalanceConfig.Enabled) return true;
@@ -113,9 +143,6 @@ public class BalanceManager
         return true;
     }
 
-    /// <summary>
-    /// Проверка наличия монеты на бирже продажи (вызывается из ExecutionBot.OnTradeSignal).
-    /// </summary>
     public async Task<bool> CheckCoinBalanceAsync(string exchange, string symbol, decimal requiredQty)
     {
         if (!_rebalanceConfig.Enabled) return true;
@@ -142,7 +169,7 @@ public class BalanceManager
 
     /// <summary>
     /// Обновление виртуальных балансов после успешной сделки.
-    /// С защитой от отрицательных балансов.
+    /// Использует атомарную операцию TryExecuteBatch для предотвращения отрицательных балансов.
     /// </summary>
     public async void UpdateBalancesAfterTrade(string buyExchange, string sellExchange, string symbol, decimal qty, decimal buyPrice, decimal sellPrice)
     {
@@ -150,27 +177,36 @@ public class BalanceManager
         {
             if (!_useVirtualBalances) return;
 
-            // ПРОВЕРКА: достаточно ли монеты на бирже продажи?
-            var sellBalances = _virtualBalanceManager.GetBalances(sellExchange);
-            if (sellBalances.TryGetValue(symbol, out var currentQty) && currentQty < qty)
+            // Атомарная операция: все изменения применяются вместе
+            var operations = new Dictionary<string, Dictionary<string, decimal>>
             {
-                ConsoleLogger.Error($"[VirtualBalance] КРИТИЧЕСКАЯ ОШИБКА: попытка продать {qty:F6} {symbol} на {sellExchange}, но баланс только {currentQty:F6}. Сделка отменена.");
-                // Откатываем покупку на buyExchange
-                _virtualBalanceManager.UpdateBalance(buyExchange, "USDT", qty * buyPrice);
-                _virtualBalanceManager.UpdateBalance(buyExchange, symbol, -qty);
+                [buyExchange] = new Dictionary<string, decimal>
+                {
+                    ["USDT"] = -qty * buyPrice,
+                    [symbol] = qty
+                },
+                [sellExchange] = new Dictionary<string, decimal>
+                {
+                    [symbol] = -qty,
+                    ["USDT"] = qty * sellPrice
+                }
+            };
+
+            bool success = _virtualBalanceManager.TryExecuteBatch(operations);
+
+            if (!success)
+            {
+                ConsoleLogger.Error($"[VirtualBalance] КРИТИЧЕСКАЯ ОШИБКА: не удалось атомарно обновить балансы для сделки {symbol}: {buyExchange} -> {sellExchange}. Балансы НЕ изменены.");
                 return;
             }
 
-            // Покупка на buyExchange: уменьшаем USDT, увеличиваем symbol
-            _virtualBalanceManager.UpdateBalance(buyExchange, "USDT", -qty * buyPrice);
-            _virtualBalanceManager.UpdateBalance(buyExchange, symbol, qty);
-
-            // Продажа на sellExchange: уменьшаем symbol, увеличиваем USDT
-            _virtualBalanceManager.UpdateBalance(sellExchange, symbol, -qty);
-            _virtualBalanceManager.UpdateBalance(sellExchange, "USDT", qty * sellPrice);
-
-            ConsoleLogger.Info($"[VirtualBalance] Обновлены балансы после сделки {symbol}: {buyExchange} -> {sellExchange}");
+            ConsoleLogger.Info($"[VirtualBalance] Атомарно обновлены балансы после сделки {symbol}: {buyExchange} -> {sellExchange}");
             await TakeSnapshotAsync("TRADE");
+
+            if (_rebalanceConfig.EnablePendingRebalance)
+            {
+                await ScheduleRebalanceAsync(buyExchange, sellExchange, symbol, qty, buyPrice, sellPrice);
+            }
         }
         catch (Exception ex)
         {
@@ -179,8 +215,167 @@ public class BalanceManager
     }
 
     /// <summary>
-    /// Запрос на внеплановую ребалансировку.
+    /// Планирует отложенную балансировку после сделки.
+    /// Создаёт два отложенных ордера:
+    /// 1. На бирже покупки: продать монету, когда цена вырастет до buyPrice + fees + profit
+    /// 2. На бирже продажи: купить монету, когда цена упадёт до sellPrice - fees - profit
     /// </summary>
+    public async Task ScheduleRebalanceAsync(string buyExchange, string sellExchange, string symbol, decimal qty, decimal buyPrice, decimal sellPrice)
+    {
+        if (!_rebalanceConfig.Enabled) return;
+
+        // Используем РЕАЛЬНЫЕ maker-комиссии из конфига (лимитные ордера)
+        decimal feePctBuy = _config.GetFeePct(buyExchange, isMaker: true);
+        decimal feePctSell = _config.GetFeePct(sellExchange, isMaker: true);
+        decimal totalFeePct = feePctBuy + feePctSell;
+        decimal minProfitPct = _rebalanceConfig.MinProfitForRebalancePct / 100m;
+
+        // На бирже покупки: продаём монету, когда цена вырастет
+        decimal targetSellPrice = buyPrice * (1 + totalFeePct + minProfitPct);
+
+        // На бирже продажи: покупаем монету, когда цена упадёт
+        decimal targetBuyPrice = sellPrice * (1 - totalFeePct - minProfitPct);
+
+        // Создаём отложенные ордера
+        var sellOrder = new PendingRebalanceOrder
+        {
+            Exchange = buyExchange,
+            Symbol = symbol,
+            Side = OrderSide.Sell,
+            TargetPrice = targetSellPrice,
+            Qty = qty,
+            OriginalPrice = buyPrice,
+            CreatedAt = DateTime.UtcNow,
+            TimeoutMinutes = _rebalanceConfig.PendingOrderTimeoutMinutes
+        };
+
+        var buyOrder = new PendingRebalanceOrder
+        {
+            Exchange = sellExchange,
+            Symbol = symbol,
+            Side = OrderSide.Buy,
+            TargetPrice = targetBuyPrice,
+            Qty = qty,
+            OriginalPrice = sellPrice,
+            CreatedAt = DateTime.UtcNow,
+            TimeoutMinutes = _rebalanceConfig.PendingOrderTimeoutMinutes
+        };
+
+        lock (_pendingOrdersLock)
+        {
+            _pendingOrders.Add(sellOrder);
+            _pendingOrders.Add(buyOrder);
+        }
+
+        ConsoleLogger.Info($"[PendingRebalance] Созданы отложенные ордера для {symbol}:");
+        ConsoleLogger.Info($"  {buyExchange}: SELL {qty:F6} {symbol} @ {targetSellPrice:F6} (исходная: {buyPrice:F6}, fees: {totalFeePct * 100:F3}%)");
+        ConsoleLogger.Info($"  {sellExchange}: BUY {qty:F6} {symbol} @ {targetBuyPrice:F6} (исходная: {sellPrice:F6}, fees: {totalFeePct * 100:F3}%)");
+    }
+
+    /// <summary>
+    /// Проверяет отложенные ордера и исполняет их, если цена достигла целевого уровня.
+    /// </summary>
+    private async Task CheckPendingOrdersAsync()
+    {
+        List<PendingRebalanceOrder> ordersToExecute;
+        List<PendingRebalanceOrder> ordersToCancel;
+
+        lock (_pendingOrdersLock)
+        {
+            ordersToExecute = new List<PendingRebalanceOrder>();
+            ordersToCancel = new List<PendingRebalanceOrder>();
+
+            foreach (var order in _pendingOrders)
+            {
+                // Проверяем таймаут
+                if ((DateTime.UtcNow - order.CreatedAt).TotalMinutes > order.TimeoutMinutes)
+                {
+                    ordersToCancel.Add(order);
+                    continue;
+                }
+
+                // Получаем текущую цену
+                var currentPrice = GetCoinPrice(order.Symbol);
+                if (currentPrice <= 0) continue;
+
+                // Проверяем, достигла ли цена целевого уровня
+                if (order.Side == OrderSide.Sell && currentPrice >= order.TargetPrice)
+                {
+                    ordersToExecute.Add(order);
+                }
+                else if (order.Side == OrderSide.Buy && currentPrice <= order.TargetPrice)
+                {
+                    ordersToExecute.Add(order);
+                }
+            }
+        }
+
+        // Исполняем ордера
+        foreach (var order in ordersToExecute)
+        {
+            await ExecutePendingOrderAsync(order);
+            lock (_pendingOrdersLock)
+            {
+                _pendingOrders.Remove(order);
+            }
+        }
+
+        // Отменяем просроченные ордера
+        foreach (var order in ordersToCancel)
+        {
+            ConsoleLogger.Warning($"[PendingRebalance] Таймаут: отменён ордер {order.Side} {order.Qty:F6} {order.Symbol} на {order.Exchange} (ждём {(DateTime.UtcNow - order.CreatedAt).TotalMinutes:F0} мин)");
+            lock (_pendingOrdersLock)
+            {
+                _pendingOrders.Remove(order);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Исполняет отложенный ордер.
+    /// </summary>
+    private async Task ExecutePendingOrderAsync(PendingRebalanceOrder order)
+    {
+        var currentPrice = GetCoinPrice(order.Symbol);
+        if (currentPrice <= 0)
+        {
+            ConsoleLogger.Warning($"[PendingRebalance] Не удалось получить цену {order.Symbol}, ордер отменён");
+            return;
+        }
+
+        ConsoleLogger.Info($"[PendingRebalance] Исполнение ордера: {order.Side} {order.Qty:F6} {order.Symbol} на {order.Exchange}");
+        ConsoleLogger.Info($"  Целевая цена: {order.TargetPrice:F6}, текущая цена: {currentPrice:F6}");
+
+        if (_useVirtualBalances)
+        {
+            // Используем РЕАЛЬНЫЕ maker-комиссии (лимитные ордера)
+            decimal feePct = _config.GetFeePct(order.Exchange, isMaker: true);
+
+            if (order.Side == OrderSide.Sell)
+            {
+                // Продаём монету за USDT
+                var usdtReceived = order.Qty * currentPrice * (1 - feePct);
+                _virtualBalanceManager.UpdateBalance(order.Exchange, order.Symbol, -order.Qty);
+                _virtualBalanceManager.UpdateBalance(order.Exchange, "USDT", usdtReceived);
+                ConsoleLogger.Success($"[PendingRebalance] ВИРТУАЛЬНАЯ продажа {order.Qty:F6} {order.Symbol} на {order.Exchange} по цене {currentPrice:F6} → получено {usdtReceived:F2} USDT (fee={feePct * 100:F3}%)");
+            }
+            else if (order.Side == OrderSide.Buy)
+            {
+                // Покупаем монету за USDT
+                var usdtSpent = order.Qty * currentPrice * (1 + feePct);
+                _virtualBalanceManager.UpdateBalance(order.Exchange, "USDT", -usdtSpent);
+                _virtualBalanceManager.UpdateBalance(order.Exchange, order.Symbol, order.Qty);
+                ConsoleLogger.Success($"[PendingRebalance] ВИРТУАЛЬНАЯ покупка {order.Qty:F6} {order.Symbol} на {order.Exchange} по цене {currentPrice:F6} за {usdtSpent:F2} USDT (fee={feePct * 100:F3}%)");
+            }
+
+            await TakeSnapshotAsync("PENDING_REBALANCE");
+        }
+        else
+        {
+            ConsoleLogger.Warning($"[PendingRebalance] РЕАЛЬНОЕ исполнение НЕ РЕАЛИЗОВАНО");
+        }
+    }
+
     public void RequestRebalance(string exchange)
     {
         ConsoleLogger.Warning($"[BalanceManager] Получен запрос на ребалансировку биржи {exchange}");
@@ -197,9 +392,6 @@ public class BalanceManager
         });
     }
 
-    /// <summary>
-    /// Проверка: мало ли USDT на бирже.
-    /// </summary>
     public async Task<bool> IsExchangeLowOnUsdtAsync(string exchange)
     {
         if (!_rebalanceConfig.Enabled) return false;
@@ -210,9 +402,6 @@ public class BalanceManager
         return balances.TryGetValue("USDT", out var usdt) && usdt < _rebalanceConfig.MinUsdtBalance;
     }
 
-    /// <summary>
-    /// Проверка: мало ли монеты на бирже.
-    /// </summary>
     public async Task<bool> IsExchangeLowOnCoinAsync(string exchange, string symbol)
     {
         if (!_rebalanceConfig.Enabled) return false;
@@ -229,9 +418,6 @@ public class BalanceManager
         return valueUsd < _rebalanceConfig.MinBalancePerCoinUsd;
     }
 
-    /// <summary>
-    /// Публичный метод получения балансов биржи (используется ExecutionBot).
-    /// </summary>
     public async Task<Dictionary<string, decimal>> GetBalancesAsync(string exchange)
     {
         if (_useVirtualBalances)
@@ -248,6 +434,7 @@ public class BalanceManager
     public BalanceSessionStatistics GetSessionStatistics() => _sessionStats;
     public BalanceSnapshot GetCurrentSnapshot() => _sessionStats.CurrentSnapshot;
     public List<BalanceSnapshot> GetSnapshotHistory() => _sessionStats.History;
+    public int GetPendingOrdersCount() => _pendingOrders.Count;
 
     // =====================================================================
     // ВНУТРЕННИЕ МЕТОДЫ
@@ -258,7 +445,6 @@ public class BalanceManager
         lock (_rebalanceLock)
         {
             if (_isRebalancing) return;
-            if ((DateTime.UtcNow - _lastRebalanceTime).TotalMinutes < _rebalanceConfig.CooldownAfterRebalanceMinutes) return;
             _isRebalancing = true;
         }
 
@@ -283,7 +469,6 @@ public class BalanceManager
                 return;
             }
 
-            // Логируем текущие балансы для отладки
             foreach (var kvp in exchangeBalances)
             {
                 var usdt = kvp.Value.TryGetValue("USDT", out var u) ? u : 0;
@@ -367,12 +552,6 @@ public class BalanceManager
         return needsRebalance;
     }
 
-    /// <summary>
-    /// Выполняет ВНУТРИБИРЖЕВУЮ ребалансировку.
-    /// На биржах с избытком USDT — покупает монеты.
-    /// На биржах с недостатком USDT — продаёт монеты.
-    /// НИКАКИХ межбиржевых переводов!
-    /// </summary>
     private async Task RebalanceAsync(Dictionary<string, string> needsRebalance)
     {
         ConsoleLogger.Info("[BalanceManager] Начало ребалансировки...");
@@ -406,11 +585,18 @@ public class BalanceManager
                     await SellCoinsToUsdtAsync(exchange, balances);
                     actionsExecuted++;
                 }
-                else if (balances.TryGetValue("USDT", out var usdt2) && usdt2 > _rebalanceConfig.MinUsdtBalance)
+                else if (balances.TryGetValue("USDT", out var usdt2) && usdt2 > _rebalanceConfig.MaxUsdtBalance)
                 {
-                    // Всегда докупать недостающие монеты, если USDT > минимума
-                    await RebalanceMissingCoinsAsync(exchange, balances);
+                    await BuyCoinsWithUsdtAsync(exchange, usdt2);
                     actionsExecuted++;
+                }
+                else
+                {
+                    if (balances.TryGetValue("USDT", out var usdt3) && usdt3 > _rebalanceConfig.MinUsdtBalance)
+                    {
+                        await RebalanceMissingCoinsAsync(exchange, balances);
+                        actionsExecuted++;
+                    }
                 }
             }
 
@@ -431,33 +617,28 @@ public class BalanceManager
         }
     }
 
-    /// <summary>
-    /// Продаёт монеты на бирже для пополнения USDT (внутрибиржевая операция).
-    /// </summary>
     private async Task SellCoinsToUsdtAsync(string exchange, Dictionary<string, decimal> balances)
     {
         ConsoleLogger.Info($"[BalanceManager] {exchange}: продажа монет для пополнения USDT");
+
+        // Используем РЕАЛЬНУЮ taker-комиссию из конфига (рыночные ордера)
+        decimal feePct = _config.GetFeePct(exchange, isMaker: false);
 
         foreach (var coin in _rebalanceConfig.CoinsToHold)
         {
             if (!balances.TryGetValue(coin, out var amount) || amount <= 0) continue;
 
             var price = GetCoinPrice(coin);
-            if (price <= 0)
-            {
-                ConsoleLogger.Debug($"[BalanceManager] {exchange}: цена {coin} = 0, пропускаем");
-                continue;
-            }
+            if (price <= 0) continue;
 
             var valueUsd = amount * price;
 
-            // Продаём только если монета значительно выше минимума (оставляем запас)
             if (valueUsd > _rebalanceConfig.MinBalancePerCoinUsd * 1.5m)
             {
                 var sellAmount = amount * 0.5m;
-                var usdtReceived = sellAmount * price * 0.998m; // за вычетом комиссии 0.2%
+                var usdtReceived = sellAmount * price * (1 - feePct);
 
-                ConsoleLogger.Info($"[BalanceManager] {exchange}: продажа {sellAmount:F6} {coin} по цене {price:F4} → получим {usdtReceived:F2} USDT");
+                ConsoleLogger.Info($"[BalanceManager] {exchange}: продажа {sellAmount:F6} {coin} по цене {price:F4} → получим {usdtReceived:F2} USDT (fee={feePct * 100:F3}%)");
 
                 if (_useVirtualBalances)
                 {
@@ -470,7 +651,6 @@ public class BalanceManager
                     ConsoleLogger.Warning($"[BalanceManager] {exchange}: РЕАЛЬНАЯ продажа НЕ РЕАЛИЗОВАНА");
                 }
 
-                // Проверяем, достигли ли мы целевого баланса USDT
                 var newBalances = await GetBalancesAsync(exchange);
                 if (newBalances != null && newBalances.TryGetValue("USDT", out var newUsdt) && newUsdt >= _rebalanceConfig.MinUsdtBalance)
                 {
@@ -481,39 +661,29 @@ public class BalanceManager
         }
     }
 
-    /// <summary>
-    /// Покупает монеты на бирже на излишек USDT (внутрибиржевая операция).
-    /// </summary>
     private async Task BuyCoinsWithUsdtAsync(string exchange, decimal usdtBalance)
     {
         ConsoleLogger.Info($"[BalanceManager] {exchange}: покупка монет на излишек USDT");
 
+        // Используем РЕАЛЬНУЮ taker-комиссию из конфига (рыночные ордера)
+        decimal feePct = _config.GetFeePct(exchange, isMaker: false);
+
         var excessUsdt = usdtBalance - _rebalanceConfig.MaxUsdtBalance;
         if (excessUsdt <= 0) return;
 
-        // Распределяем излишек равномерно между всеми монетами из списка
         var usdtPerCoin = excessUsdt / _rebalanceConfig.CoinsToHold.Count;
 
         foreach (var coin in _rebalanceConfig.CoinsToHold)
         {
             var price = GetCoinPrice(coin);
-            if (price <= 0)
-            {
-                ConsoleLogger.Debug($"[BalanceManager] {exchange}: цена {coin} = 0, пропускаем");
-                continue;
-            }
+            if (price <= 0) continue;
 
             var buyAmount = usdtPerCoin / price;
-            var usdtSpent = buyAmount * price * 1.002m; // с учётом комиссии 0.2%
+            var usdtSpent = buyAmount * price * (1 + feePct);
 
-            // Защита от слишком больших покупок
-            if (usdtSpent > usdtBalance)
-            {
-                ConsoleLogger.Warning($"[BalanceManager] {exchange}: попытка потратить {usdtSpent:F2} USDT, но доступно только {usdtBalance:F2}. Пропускаем.");
-                continue;
-            }
+            if (usdtSpent > usdtBalance) continue;
 
-            ConsoleLogger.Info($"[BalanceManager] {exchange}: покупка {buyAmount:F6} {coin} по цене {price:F4} за {usdtSpent:F2} USDT");
+            ConsoleLogger.Info($"[BalanceManager] {exchange}: покупка {buyAmount:F6} {coin} по цене {price:F4} за {usdtSpent:F2} USDT (fee={feePct * 100:F3}%)");
 
             if (_useVirtualBalances)
             {
@@ -528,14 +698,13 @@ public class BalanceManager
         }
     }
 
-    /// <summary>
-    /// Докупает конкретные недостающие монеты (когда USDT в норме, но монет мало).
-    /// </summary>
     private async Task RebalanceMissingCoinsAsync(string exchange, Dictionary<string, decimal> balances)
     {
         if (!balances.TryGetValue("USDT", out var usdt)) return;
 
-        // Используем только 50% от доступного USDT сверх минимума
+        // Используем РЕАЛЬНУЮ taker-комиссию из конфига (рыночные ордера)
+        decimal feePct = _config.GetFeePct(exchange, isMaker: false);
+
         var availableUsdt = (usdt - _rebalanceConfig.MinUsdtBalance) * 0.5m;
         if (availableUsdt <= 0) return;
 
@@ -570,11 +739,11 @@ public class BalanceManager
             if (price <= 0) continue;
 
             var buyAmount = usdtPerCoin / price;
-            var usdtSpent = buyAmount * price * 1.002m;
+            var usdtSpent = buyAmount * price * (1 + feePct);
 
             if (usdtSpent > availableUsdt) continue;
 
-            ConsoleLogger.Info($"[BalanceManager] {exchange}: покупка {buyAmount:F6} {coin} по цене {price:F4} за {usdtSpent:F2} USDT");
+            ConsoleLogger.Info($"[BalanceManager] {exchange}: покупка {buyAmount:F6} {coin} по цене {price:F4} за {usdtSpent:F2} USDT (fee={feePct * 100:F3}%)");
 
             if (_useVirtualBalances)
             {
@@ -589,10 +758,6 @@ public class BalanceManager
         }
     }
 
-    /// <summary>
-    /// Получает текущую цену монеты из MarketDataEngine (средняя по всем биржам).
-    /// С защитой от деления на ноль и некорректных данных.
-    /// </summary>
     private decimal GetCoinPrice(string coin)
     {
         try
@@ -600,7 +765,6 @@ public class BalanceManager
             var snapshot = _engine.GetMarketSnapshot(coin);
             if (snapshot == null || snapshot.Count == 0) return 0;
 
-            // Берём только валидные цены (> 0)
             var validPrices = snapshot.Where(s => s.Price > 0).ToList();
             if (validPrices.Count == 0) return 0;
 
@@ -634,7 +798,6 @@ public class BalanceManager
             }
         }
 
-        // Вычисляем изменения относительно предыдущего снимка
         if (_sessionStats.CurrentSnapshot != null)
         {
             foreach (var exchange in snapshot.Balances.Keys)
@@ -650,7 +813,6 @@ public class BalanceManager
             }
         }
 
-        // Обновляем сессионную статистику
         if (_sessionStats.InitialSnapshot == null)
         {
             _sessionStats.InitialSnapshot = snapshot;
@@ -697,6 +859,7 @@ public class BalanceManager
                 LastUpdate = _sessionStats.LastUpdate,
                 RebalanceCount = _sessionStats.RebalanceCount,
                 TradeCount = _sessionStats.TradeCount,
+                PendingOrdersCount = _pendingOrders.Count,
                 InitialSnapshot = _sessionStats.InitialSnapshot,
                 CurrentSnapshot = _sessionStats.CurrentSnapshot,
                 TotalChanges = _sessionStats.GetTotalChanges(),
@@ -718,17 +881,25 @@ public class BalanceManager
     }
 }
 
-// =====================================================================
-// КЛАССЫ ДЛЯ СТАТИСТИКИ БАЛАНСОВ
-// =====================================================================
-
 /// <summary>
-/// Снимок балансов всех бирж в конкретный момент времени.
+/// Отложенный ордер на балансировку.
 /// </summary>
+public class PendingRebalanceOrder
+{
+    public string Exchange { get; set; } = "";
+    public string Symbol { get; set; } = "";
+    public OrderSide Side { get; set; }
+    public decimal TargetPrice { get; set; }
+    public decimal Qty { get; set; }
+    public decimal OriginalPrice { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public int TimeoutMinutes { get; set; }
+}
+
 public class BalanceSnapshot
 {
     public DateTime Timestamp { get; set; }
-    public string EventType { get; set; } = ""; // START, REBALANCE, TRADE
+    public string EventType { get; set; } = "";
     public Dictionary<string, Dictionary<string, decimal>> Balances { get; set; } = new();
     public Dictionary<string, Dictionary<string, decimal>> Changes { get; set; } = new();
 
@@ -749,9 +920,6 @@ public class BalanceSnapshot
     }
 }
 
-/// <summary>
-/// Сводная статистика по балансам за сессию.
-/// </summary>
 public class BalanceSessionStatistics
 {
     public DateTime SessionStart { get; set; }

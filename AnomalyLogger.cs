@@ -1,10 +1,12 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: AnomalyLogger.cs
-// Version: 1.3.0
+// Version: 1.3.1
 // Description: Модуль обнаружения аномалий и генерации торговых сигналов.
 //              Логирование цен в момент SIG_OPEN и SIG_CLOSE для анализа mean reversion.
+//              Дедупликация XSPREAD — по символу (а не по паре бирж), cooldown 5 сек.
 // ============================================================
+using CryptoClients.Net.Enums;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -27,6 +29,9 @@ public class AnomalyLogger
     private readonly Dictionary<string, DateTime> _liveSignals = new();
     private readonly Dictionary<string, DateTime> _xspreadCooldowns = new();
 
+    // Cooldown для XSPREAD — по символу, 5 секунд
+    private const int XSpreadCooldownSeconds = 5;
+
     public event Action<TradeSignal>? OnTradeSignal;
 
     public AnomalyLogger(MarketDataEngine engine, BotConfig config, string outputDir)
@@ -44,7 +49,10 @@ public class AnomalyLogger
         // Инициализация anomalies файла
         var anomaliesFs = new FileStream(_csvPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
         _anomaliesWriter = new StreamWriter(anomaliesFs, System.Text.Encoding.UTF8) { AutoFlush = true };
+
         await _anomaliesWriter.WriteLineAsync("Timestamp;Type;Symbol;Ex1;Ex2;Detail");
+        // TRIANGLE записи будут иметь формат:
+        // Timestamp;TRIANGLE;SYMBOL;EXCHANGE;-;symbol=... btc=... eth=... spread_btc=...% spread_eth=...% fees=0.3%
 
         // Инициализация analysis файла
         var analysisFs = new FileStream(_analysisCsvPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
@@ -53,7 +61,8 @@ public class AnomalyLogger
 
         ConsoleLogger.Info($"[AnomalyLogger] Запущен. Файл: {_csvPath}");
         ConsoleLogger.Info($"[AnalysisLogger] Запущен. Файл: {_analysisCsvPath}");
-        ConsoleLogger.Info($" Порог XSPREAD: {_config.Settings.XSpreadThreshold}%, мин.отклонение: {_config.Settings.MinDeviationPct}%, Z-open: {_config.Settings.ZScoreThreshold}\n");
+        ConsoleLogger.Info($" Порог XSPREAD: {_config.Settings.XSpreadThreshold}%, мин.отклонение: {_config.Settings.MinDeviationPct}%, Z-open: {_config.Settings.ZScoreThreshold}");
+        ConsoleLogger.Info($" XSPREAD cooldown: {XSpreadCooldownSeconds}с (по символу)\n");
 
         try
         {
@@ -92,6 +101,7 @@ public class AnomalyLogger
     {
         if (!_engine.IsReady) return;
 
+        // === Z-SCORE аномалии (SIG_OPEN / SIG_CLOSE) ===
         foreach (var symbol in _engine.AvailableSymbols)
         {
             var snapshot = _engine.GetMarketSnapshot(symbol);
@@ -126,11 +136,9 @@ public class AnomalyLogger
                     {
                         _liveSignals[sigKey] = DateTime.UtcNow;
 
-                        // Логируем SIG_OPEN в anomalies
                         await WriteAsync(ct, "SIG_OPEN", symbol, s.Exchange, "-",
                             $"z={z:F2} ema={_emaZ[emaKey]:F2} zNorm={zNorm:F2} dev={devPct:+0.000;-0.000}%");
 
-                        // Логируем цены в analysis_log
                         await LogSignalOpenAsync(ct, symbol, s.Exchange, dir, z, zNorm, devPct);
 
                         ConsoleLogger.Debug($": [{DateTime.UtcNow:HH:mm:ss}] SIG_OPEN {symbol} {s.Exchange} {dir} zNorm={zNorm:F2} dev={devPct:+0.000}%");
@@ -139,6 +147,7 @@ public class AnomalyLogger
             }
         }
 
+        // === Проверка закрытия сигналов ===
         decimal closeThreshold = _config.Settings.ZScoreThreshold - 0.5m;
         var deadKeys = new List<string>();
 
@@ -178,10 +187,7 @@ public class AnomalyLogger
                 deadKeys.Add(kvp.Key);
                 var dur = (DateTime.UtcNow - kvp.Value).TotalSeconds;
 
-                // Логируем SIG_CLOSE в anomalies
                 await WriteAsync(ct, "SIG_CLOSE", sigSymbol, sigEx, sigDir, $"lived={dur:F0}s");
-
-                // Логируем цены в analysis_log
                 await LogSignalCloseAsync(ct, sigSymbol, sigEx, sigDir, (int)dur);
 
                 ConsoleLogger.Debug($": [{DateTime.UtcNow:HH:mm:ss}] SIG_CLOSE {sigSymbol} {sigEx} {sigDir} lived={dur:F0}s");
@@ -190,7 +196,7 @@ public class AnomalyLogger
 
         foreach (var k in deadKeys) _liveSignals.Remove(k);
 
-        // XSPREAD
+        // === XSPREAD (межбиржевой спред) ===
         foreach (var symbol in _engine.AvailableSymbols)
         {
             var snapshot = _engine.GetMarketSnapshot(symbol);
@@ -206,15 +212,35 @@ public class AnomalyLogger
 
             if (bidEx == askEx) continue;
 
-            // ИСПРАВЛЕНО: формула теперь (bestBid - bestAsk) / bestAsk
-            // Это даёт отрицательное значение, когда bestBid < bestAsk (нет спреда)
+            // Формула crossSpread:
+            // bestAsk - bestBid < 0, когда есть спред (bestBid > bestAsk)
+            // crossSpread отрицательный → условие crossSpread < XSpreadThreshold срабатывает
             decimal crossSpread = (bestAsk - bestBid) / bestBid * 100m;
 
-            if (crossSpread < _config.Settings.XSpreadThreshold && bidEx != askEx)
+            if (crossSpread < _config.Settings.XSpreadThreshold)
             {
+                // ДЕДУПЛИКАЦИЯ ПО СИМВОЛУ (не по паре бирж!)
+                // Это решает проблему: ExecutionBot отбрасывает неторгуемые биржи,
+                // но дедупликация не должна блокировать повторные сигналы по той же монете.
+                if (_xspreadCooldowns.TryGetValue(symbol, out var lastTime) &&
+                    (DateTime.UtcNow - lastTime).TotalSeconds < XSpreadCooldownSeconds)
+                    continue;
+
+                _xspreadCooldowns[symbol] = DateTime.UtcNow;
+
                 await WriteXSpreadAsync(ct, symbol, bidEx, askEx, bestBid, bestAsk, crossSpread);
+
+                // === НОВОЕ: Логирование треугольных спредов ===
+                // Проверяем треугольные спреды на обеих биржах
+                //await LogTriangleSpreadsAsync(ct, symbol, askEx, bestAsk);  // биржа покупки
+                //await LogTriangleSpreadsAsync(ct, symbol, bidEx, bestBid);  // биржа продажи
+
             }
+
+
         }
+
+
     }
 
     private async Task LogSignalOpenAsync(CancellationToken ct, string symbol, string exchange, string direction, decimal zScore, decimal zNorm, decimal devPct)
@@ -294,14 +320,6 @@ public class AnomalyLogger
 
     private async Task WriteXSpreadAsync(CancellationToken ct, string symbol, string bidEx, string askEx, decimal bestBid, decimal bestAsk, decimal crossSpread)
     {
-        string xKey = $"{symbol}_{askEx}_{bidEx}";
-
-        if (_xspreadCooldowns.TryGetValue(xKey, out var lastTime) &&
-            (DateTime.UtcNow - lastTime).TotalSeconds < _config.Settings.DedupSeconds)
-            return;
-
-        _xspreadCooldowns[xKey] = DateTime.UtcNow;
-
         decimal edge = -crossSpread;
 
         await WriteAsync(ct, "XSPREAD", symbol, askEx, bidEx,
@@ -322,6 +340,71 @@ public class AnomalyLogger
                 EdgePct = edge,
                 Timestamp = DateTime.UtcNow
             });
+        }
+    }
+
+    /// <summary>
+    /// Рассчитывает треугольные спреды для монеты на конкретной бирже.
+    /// Проверяет пути: монета → BTC → USDT и монета → ETH → USDT
+    /// </summary>
+    private async Task LogTriangleSpreadsAsync(CancellationToken ct, string symbol, string exchange, decimal symbolPrice)
+    {
+        try
+        {
+            var snapshot = _engine.GetMarketSnapshot(symbol);
+            if (snapshot == null) return;
+
+            var exchangeBook = snapshot.FirstOrDefault(s => s.Exchange == exchange);
+            if (exchangeBook == null) return;
+
+            // Получаем цены базовых валют (BTC, ETH) на той же бирже
+            var btcSnapshot = _engine.GetMarketSnapshot("BTC");
+            var ethSnapshot = _engine.GetMarketSnapshot("ETH");
+
+            if (btcSnapshot == null || ethSnapshot == null) return;
+
+            var btcBook = btcSnapshot.FirstOrDefault(s => s.Exchange == exchange);
+            var ethBook = ethSnapshot.FirstOrDefault(s => s.Exchange == exchange);
+
+            if (btcBook == null || ethBook == null) return;
+
+            // Проверяем, есть ли пары symbol/BTC и symbol/ETH
+            // В текущей архитектуре мы работаем только с USDT-парами
+            // Поэтому рассчитываем кросс-курсы через USDT
+
+            // Путь 1: symbol → USDT → BTC → USDT (бессмысленно, т.к. круг)
+            // Путь 2: symbol → USDT (прямая продажа)
+            // Путь 3: symbol → BTC (если есть пара symbol/BTC) → USDT
+
+            // Для упрощения: считаем спред между прямой ценой и расчетной через BTC/ETH
+
+            // Расчетная цена symbol через BTC:
+            // symbol/BTC = symbol/USDT ÷ BTC/USDT
+            decimal calculatedPriceViaBtc = symbolPrice / btcBook.Price;
+            decimal spreadViaBtc = ((symbolPrice - calculatedPriceViaBtc) / calculatedPriceViaBtc) * 100m;
+
+            // Расчетная цена symbol через ETH:
+            decimal calculatedPriceViaEth = symbolPrice / ethBook.Price;
+            decimal spreadViaEth = ((symbolPrice - calculatedPriceViaEth) / calculatedPriceViaEth) * 100m;
+
+            // Комиссии: 3 операции × 0.1% = 0.3%
+            decimal totalFees = 0.3m;
+
+            // Логируем только если спред > комиссий
+            if (Math.Abs(spreadViaBtc) > totalFees || Math.Abs(spreadViaEth) > totalFees)
+            {
+                string detail = $"symbol={symbolPrice:F6} btc={btcBook.Price:F2} eth={ethBook.Price:F2} " +
+                               $"spread_btc={spreadViaBtc:+0.000;-0.000}% spread_eth={spreadViaEth:+0.000;-0.000}% " +
+                               $"fees={totalFees}%";
+
+                await WriteAsync(ct, "TRIANGLE", symbol, exchange, "-", detail);
+
+                ConsoleLogger.Info($"[Triangle] {symbol} на {exchange}: спред через BTC={spreadViaBtc:+0.000}%, через ETH={spreadViaEth:+0.000}% (комиссии {totalFees}%)");
+            }
+        }
+        catch (Exception ex)
+        {
+            ConsoleLogger.Debug($"[Triangle] Ошибка расчета спредов для {symbol} на {exchange}: {ex.Message}");
         }
     }
 

@@ -1,7 +1,7 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: MockExchangeExecutor.cs
-// Version: 1.0.0
+// Version: 1.2.0
 // Description: Симулятор биржи для paper-trading режима.
 // ============================================================
 
@@ -13,6 +13,7 @@ using CryptoExchange.Net.Objects;
 public class MockExchangeExecutor : IExchangeExecutor
 {
     private readonly MarketDataEngine _engine;
+    private readonly BotConfig _config;
     private readonly Dictionary<string, OrderHandle> _orders = new();
     private int _counter;
 
@@ -28,7 +29,11 @@ public class MockExchangeExecutor : IExchangeExecutor
         [("KuCoin", OrderType.Taker)] = 0.0010m
     };
 
-    public MockExchangeExecutor(MarketDataEngine engine) => _engine = engine;
+    public MockExchangeExecutor(MarketDataEngine engine, BotConfig config)
+    {
+        _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+    }
 
     public Task<OrderHandle> PlaceLimitOrder(string exchange, string symbol, OrderSide side, decimal price, decimal qty)
     {
@@ -145,5 +150,8 @@ public class MockExchangeExecutor : IExchangeExecutor
     }
 
     public decimal GetFeePct(string exchange, OrderType type, OrderSide side)
-        => Fees.TryGetValue((exchange, type), out var f) ? f : 0.0010m;
+    {
+        bool isMaker = type == OrderType.Maker;
+        return _config.GetFeePct(exchange, isMaker);
+    }
 }

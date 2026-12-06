@@ -1,7 +1,7 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: Program.cs
-// Version: 1.2.2
+// Version: 1.2.7
 // Description: Точка входа приложения. Инициализация и запуск всех модулей бота.
 // ============================================================
 using CryptoClients.Net;
@@ -9,6 +9,8 @@ using CryptoClients.Net.Interfaces;
 using Microsoft.Extensions.DependencyInjection;
 using System;
 using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using TradeBot.Core;
@@ -72,7 +74,7 @@ class Program
         var dataEngine = new MarketDataEngine(factory, config);
 
         // 2. Executor
-        IExchangeExecutor executor = new MockExchangeExecutor(dataEngine);
+        IExchangeExecutor executor = new MockExchangeExecutor(dataEngine, config);
 
         // 3. ExecutionBot (с null BalanceManager — связывание позже)
         var executionBot = new ExecutionBot(dataEngine, executor, notifier, config, outputDir, null);
@@ -114,6 +116,7 @@ class Program
             ConsoleLogger.Info("ФАЗА 1: Подключение WebSocket...");
             var engineTask = dataEngine.StartAsync(cts.Token);
             await dataEngine.WaitForReadyAsync();
+
             ConsoleLogger.Info("\nФАЗА 2: Запуск модулей анализа...\n");
             await notifier.SendInfoAsync("WebSocket подключен. Модули анализа запущены.");
 
@@ -147,3 +150,4 @@ class Program
         ConsoleLogger.Close();
     }
 }
+

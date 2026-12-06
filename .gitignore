@@ -364,3 +364,26 @@ FodyWeavers.xsd
 
 # Log files
 monitor_output/
+
+# Конфиги с ключами
+config.json
+xchg_*.json
+virtual_balances.json
+
+# Секреты
+*.secret
+*.key
+
+# Build output
+bin/
+obj/
+.vs/
+*.user
+
+# Логи (опционально)
+monitor_output/
+*.log
+
+/PROJECT_CONTEXT.md
+/config.json
+/virtual_balances.json

@@ -1,7 +1,7 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: BotConfig.cs
-// Version: 1.0.0
+// Version: 1.2.7
 // Description: Классы конфигурации бота. Поддержка индивидуальных пулов монет для бирж.
 // ============================================================
 
@@ -43,6 +43,32 @@ public class BotConfig
 
     [JsonPropertyName("virtualBalances")]
     public VirtualBalanceConfig VirtualBalances { get; set; } = new();
+
+    /// <summary>
+    /// Комиссии бирж. Ключ — название биржи (Bybit, BingX, Mexc, Bitget).
+    /// </summary>
+    [JsonPropertyName("exchangeFees")]
+    public Dictionary<string, ExchangeFeeConfig> ExchangeFees { get; set; } = new()
+    {
+        // Дефолтные значения, если в конфиге не указаны
+        ["Bybit"] = new ExchangeFeeConfig { Maker = 0.001m, Taker = 0.001m },
+        ["BingX"] = new ExchangeFeeConfig { Maker = 0.001m, Taker = 0.001m },
+        ["Mexc"] = new ExchangeFeeConfig { Maker = 0.000m, Taker = 0.0005m },
+        ["Bitget"] = new ExchangeFeeConfig { Maker = 0.001m, Taker = 0.001m }
+    };
+
+    /// <summary>
+    /// Получить комиссию для конкретной биржи и типа ордера.
+    /// </summary>
+    public decimal GetFeePct(string exchange, bool isMaker)
+    {
+        if (ExchangeFees != null && ExchangeFees.TryGetValue(exchange, out var feeConfig))
+        {
+            return isMaker ? feeConfig.Maker : feeConfig.Taker;
+        }
+        // Дефолт — 0.1% maker, 0.2% taker
+        return isMaker ? 0.001m : 0.002m;
+    }
 
     [JsonPropertyName("tradingEnabled")]
     public Dictionary<string, bool> TradingEnabled { get; set; } = new()
@@ -208,6 +234,27 @@ public class RebalanceConfig
 
     [JsonPropertyName("logBalancesToFile")]
     public bool LogBalancesToFile { get; set; } = false;
+
+    /// <summary>
+    /// Минимальная прибыль в процентах, при которой имеет смысл исполнять отложенный ордер на ребаланс.
+    /// Учитывает комиссии биржи и гарантирует, что ребаланс не убыточен.
+    /// </summary>
+    [JsonPropertyName("minProfitForRebalancePct")]
+    public decimal MinProfitForRebalancePct { get; set; } = 0.1m;
+
+    /// <summary>
+    /// Таймаут отложенного ордера на ребаланс (в минутах).
+    /// Если за это время цена не достигла целевого уровня, ордер отменяется.
+    /// </summary>
+    [JsonPropertyName("pendingOrderTimeoutMinutes")]
+    public int PendingOrderTimeoutMinutes { get; set; } = 5;
+
+    /// <summary>
+    /// Включить отложенную балансировку через лимитные ордера.
+    /// Если false — отложенные ордера не создаются и не исполняются.
+    /// </summary>
+    [JsonPropertyName("enablePendingRebalance")]
+    public bool EnablePendingRebalance { get; set; } = false;
 }
 
 public class VirtualBalanceConfig
@@ -219,3 +266,21 @@ public class VirtualBalanceConfig
     public Dictionary<string, Dictionary<string, decimal>> Exchanges { get; set; } = new();
 }
 
+/// <summary>
+/// Конфигурация комиссий для конкретной биржи.
+/// Значения в долях (0.001 = 0.1%, 0.002 = 0.2%).
+/// </summary>
+public class ExchangeFeeConfig
+{
+    /// <summary>
+    /// Комиссия maker (для лимитных ордеров, которые попадают в стакан).
+    /// </summary>
+    [JsonPropertyName("maker")]
+    public decimal Maker { get; set; } = 0.001m;
+
+    /// <summary>
+    /// Комиссия taker (для рыночных ордеров, которые сразу исполняются).
+    /// </summary>
+    [JsonPropertyName("taker")]
+    public decimal Taker { get; set; } = 0.002m;
+}

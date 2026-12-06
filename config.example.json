@@ -1,0 +1,132 @@
+{
+  "version": "1.2.7",
+  "mode": "paper",
+  "exchanges": {
+    "Mexc": { "symbols": [ "BTC", "ETH", "FLOKI", "POL", "AVAX", "PEPE", "AAVE", "WIF", "UNI", "GMX", "LTC", "SHIB" ] },
+    "BingX": { "symbols": [ "BTC", "ETH", "FLOKI", "POL", "AVAX", "PEPE", "AAVE", "WIF", "UNI", "GMX", "LTC", "SHIB" ] },
+    "Bybit": { "symbols": [ "BTC", "ETH", "FLOKI", "POL", "AVAX", "PEPE", "AAVE", "WIF", "UNI", "GMX", "LTC", "SHIB" ] },
+    "Bitget": { "symbols": [ "BTC", "ETH", "FLOKI", "POL", "AVAX", "PEPE", "AAVE", "WIF", "UNI", "GMX", "LTC", "SHIB" ] }
+  },
+  "tradingEnabled": {
+    "Mexc": false,
+    "BingX": true,
+    "Bybit": true,
+    "Bitget": false
+  },
+  "outputFolder": "monitor_output",
+  "settings": {
+    "tradeAmount": 150.0,
+    "minEdgePct": 0.15,
+    "fillTimeoutSeconds": 5,
+    "maxConcurrentPositions": 10,
+    "cooldownMinutes": 1,
+    "zScoreThreshold": 2.0,
+    "minDeviationPct": 0.15,
+    "xSpreadThreshold": -0.25,
+    "emaAlpha": 0.1,
+    "dedupSeconds": 60,
+    "heartbeatIntervalSeconds": 300,
+    "healthCheckIntervalSeconds": 30,
+    "staleThresholdSeconds": 300,
+    "latencyIntervalSeconds": 60,
+    "minExchangesPerSymbol": 3
+  },
+  "connectionDelays": {
+    "Mexc": 50,
+    "BingX": 50,
+    "Bybit": 50,
+    "Bitget": 500
+  },
+  "rebalance": {
+    "enabled": true,
+    "checkIntervalMinutes": 5,
+    "disbalanceThresholdPct": 30,
+    "criticalThresholdPct": 50,
+    "minUsdtBalance": 100,
+    "maxUsdtBalance": 300,
+    "minBalancePerCoinUsd": 50,
+    "targetUsdtAllocationPct": 40,
+    "targetCoinsAllocationPct": 60,
+    "pauseTradingDuringRebalance": true,
+    "maxRebalanceTradesPerCycle": 5,
+    "cooldownAfterRebalanceMinutes": 10,
+    "interExchangeTransferEnabled": false,
+    "coinsToHold": [ "FLOKI", "POL", "AVAX", "PEPE", "AAVE", "WIF", "UNI", "GMX", "LTC", "SHIB" ],
+    "logBalancesToFile": true,
+    "minProfitForRebalancePct": 0.1,
+    "pendingOrderTimeoutMinutes": 5,
+    "enablePendingRebalance": false
+  },
+  "virtualBalances": {
+    "enabled": true,
+    "exchanges": {
+      "Bybit": {
+        "USDT": 500,
+        "FLOKI": 100000000,
+        "POL": 2000,
+        "AVAX": 40,
+        "PEPE": 100000000,
+        "AAVE": 4,
+        "WIF": 400,
+        "UNI": 40,
+        "GMX": 10,
+        "LTC": 4,
+        "SHIB": 20000000
+      },
+      "BingX": {
+        "USDT": 500,
+        "FLOKI": 100000000,
+        "POL": 2000,
+        "AVAX": 40,
+        "PEPE": 100000000,
+        "AAVE": 4,
+        "WIF": 400,
+        "UNI": 40,
+        "GMX": 10,
+        "LTC": 4,
+        "SHIB": 20000000
+      }
+    }
+  },
+  "telegram": {
+    "enabled": false,
+    "botToken": "",
+    "chatId": ""
+  },
+  "apiKeys": {
+    "Mexc": {
+      "key": "",
+      "secret": ""
+    },
+    "Bitget": {
+      "key": "",
+      "secret": ""
+    },
+    "Bybit": {
+      "key": "fake_key_for_paper",
+      "secret": "fake_secret"
+    },
+    "BingX": {
+      "key": "fake_key_for_paper",
+      "secret": "fake_secret"
+    }
+  },
+  "exchangeFees": {
+    "Mexc": {
+      "maker": 0.0000,
+      "taker": 0.0005
+    },
+    "BingX": {
+      "maker": 0.0010,
+      "taker": 0.0010
+    },
+    "Bybit": {
+      "maker": 0.0010,
+      "taker": 0.0010
+    },
+    "Bitget": {
+      "maker": 0.0010,
+      "taker": 0.0010
+    }
+  }
+}

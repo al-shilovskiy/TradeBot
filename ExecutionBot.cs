@@ -1,9 +1,10 @@
 ﻿// ============================================================
 // TradeBot - Z-Score Arbitrage Bot
 // File: ExecutionBot.cs
-// Version: 1.2.4
+// Version: 1.3.0
 // Description: Модуль исполнения сделок. Фильтрация по API-ключам,
 //              проверка балансов, поддержка виртуальных балансов.
+//              Расширенное логирование причин пропуска сделок.
 // ============================================================
 using System;
 using System.Collections.Generic;
@@ -25,7 +26,23 @@ public class ExecutionBot : IBotController
     private readonly SemaphoreSlim _lock = new SemaphoreSlim(1, 1);
     private readonly Dictionary<string, DateTime> _cooldowns = new();
     private const int CooldownMinutes = 1;
-    private long _filled, _unwound, _noFill, _stale, _skippedNoKey, _skippedNoFunds;
+
+    // === Счётчики причин пропуска сделок (для анализа) ===
+    private long _filled;
+    private long _unwound;
+    private long _noFill;
+    private long _skippedNotReady;         // Движок не готов
+    private long _skippedNotXSpread;       // Не XSPREAD сигнал
+    private long _skippedMinExchanges;     // Недостаточно бирж в снапшоте
+    private long _skippedNoKey;            // Нет API-ключей на нужных биржах
+    private long _skippedSameExchange;     // Покупка и продажа на одной бирже
+    private long _skippedLowEdge;          // Edge ниже минимума (STALE)
+    private long _skippedNoUsdt;           // Недостаточно USDT на бирже покупки
+    private long _skippedNoCoin;           // Недостаточно монеты на бирже продажи
+    private long _skippedTooManyPos;       // Превышен лимит позиций
+    private long _skippedCooldown;         // Cooldown не истёк
+    private long _skippedPaused;           // Торговля на паузе
+
     private decimal _totalPnl;
     private bool _isTrading = true;
     private bool _isPaused;
@@ -85,7 +102,7 @@ public class ExecutionBot : IBotController
             }
             catch { }
 
-            ConsoleLogger.Info($"\n[ExecutionBot] Итог: FILLED={_filled}, UNWOUND={_unwound}, NO_FILL={_noFill}, STALE={_stale}, ПРОПУЩЕНО(НЕТ КЛЮЧЕЙ)={_skippedNoKey}, ПРОПУЩЕНО(НЕТ БАЛАНСА)={_skippedNoFunds}, PnL=${_totalPnl:+0.00;-0.00}");
+            LogFinalStatistics();
         }
     }
 
@@ -93,18 +110,36 @@ public class ExecutionBot : IBotController
     {
         try
         {
-            if (!_isTrading || _isPaused) return;
-            if (!_engine.IsReady) return;
-            if (sig.Type != "XSPREAD") return;
+            // === Проверка готовности системы ===
+            if (!_isTrading)
+            {
+                Interlocked.Increment(ref _skippedPaused);
+                return;
+            }
+            if (_isPaused)
+            {
+                Interlocked.Increment(ref _skippedPaused);
+                return;
+            }
+            if (!_engine.IsReady)
+            {
+                Interlocked.Increment(ref _skippedNotReady);
+                return;
+            }
+            if (sig.Type != "XSPREAD")
+            {
+                Interlocked.Increment(ref _skippedNotXSpread);
+                return;
+            }
 
             var snapshot = _engine.GetMarketSnapshot(sig.Symbol);
             if (snapshot == null || snapshot.Count < _config.Settings.MinExchangesPerSymbol)
             {
-                Interlocked.Increment(ref _stale);
+                Interlocked.Increment(ref _skippedMinExchanges);
                 return;
             }
 
-            // === НОВАЯ ЛОГИКА: Фильтруем только биржи с API-ключами ===
+            // === Фильтрация только бирж с API-ключами ===
             var tradableBooks = snapshot
                 .Where(s => HasApiKey(s.Exchange))
                 .ToList();
@@ -123,7 +158,7 @@ public class ExecutionBot : IBotController
 
             if (buyBook.Exchange == sellBook.Exchange)
             {
-                // Нельзя торговать на одной бирже — нет спреда
+                Interlocked.Increment(ref _skippedSameExchange);
                 return;
             }
 
@@ -133,11 +168,10 @@ public class ExecutionBot : IBotController
 
             if (liveEdge < _config.Settings.MinEdgePct)
             {
-                Interlocked.Increment(ref _stale);
-                ConsoleLogger.Debug($"- [{DateTime.UtcNow:HH:mm:ss:fff}] {sig.Symbol} STALE: сигнал edge={sig.EdgePct:F3}% -> edge между торгуемыми биржами ({buyBook.Exchange}->{sellBook.Exchange})={liveEdge:F3}%");
+                Interlocked.Increment(ref _skippedLowEdge);
+                ConsoleLogger.Debug($"- [{DateTime.UtcNow:HH:mm:ss:fff}] {sig.Symbol} STALE: сигнал edge={sig.EdgePct:F3}% -> edge между торгуемыми биржами ({buyBook.Exchange}->{sellBook.Exchange})={liveEdge:F3}% < {_config.Settings.MinEdgePct}%");
                 return;
             }
-            // ==========================================================
 
             // === Проверка достаточности балансов на обеих биржах ===
             decimal actualTradeAmount = _config.Settings.TradeAmount;
@@ -145,14 +179,14 @@ public class ExecutionBot : IBotController
 
             if (_balanceManager != null)
             {
-                // 1. Проверяем USDT на бирже покупки
+                // 1. Проверяем USDT на бирже покупки и динамически уменьшаем объём
                 var buyBalances = await _balanceManager.GetBalancesAsync(buyBook.Exchange);
                 if (buyBalances != null && buyBalances.TryGetValue("USDT", out var availableUsdt))
                 {
                     if (availableUsdt < minTradeAmount)
                     {
-                        ConsoleLogger.Debug($"[ExecBot] Пропуск {sig.Symbol}: критически мало USDT на {buyBook.Exchange} ({availableUsdt:F2} < {minTradeAmount})");
-                        Interlocked.Increment(ref _skippedNoFunds);
+                        ConsoleLogger.Warning($"[ExecBot] Пропуск {sig.Symbol}: критически мало USDT на {buyBook.Exchange} ({availableUsdt:F2} < {minTradeAmount})");
+                        Interlocked.Increment(ref _skippedNoUsdt);
                         return;
                     }
 
@@ -160,28 +194,52 @@ public class ExecutionBot : IBotController
                     if (availableUsdt < actualTradeAmount)
                     {
                         actualTradeAmount = availableUsdt * 0.95m;
-                        ConsoleLogger.Info($"[ExecBot] {sig.Symbol}: объём сделки уменьшен с ${_config.Settings.TradeAmount} до ${actualTradeAmount:F2} (доступно {availableUsdt:F2} USDT на {buyBook.Exchange})");
+                        ConsoleLogger.Info($"[ExecBot] {sig.Symbol}: объём сделки уменьшен с ${_config.Settings.TradeAmount:F2} до ${actualTradeAmount:F2} (доступно {availableUsdt:F2} USDT на {buyBook.Exchange})");
                     }
                 }
 
-                // 2. Проверяем монету на бирже продажи
+                // 2. Проверяем монету на бирже продажи и динамически уменьшаем объём
                 decimal requiredQty = actualTradeAmount / liveBuyPrice;
                 var sellBalances = await _balanceManager.GetBalancesAsync(sellBook.Exchange);
                 if (sellBalances != null && sellBalances.TryGetValue(sig.Symbol, out var availableCoin))
                 {
+                    decimal minRequiredQty = minTradeAmount / liveBuyPrice;
+
+                    if (availableCoin < minRequiredQty)
+                    {
+                        ConsoleLogger.Warning($"[ExecBot] Пропуск {sig.Symbol}: критически мало {sig.Symbol} на {sellBook.Exchange} ({availableCoin:F6} < {minRequiredQty:F6})");
+                        Interlocked.Increment(ref _skippedNoCoin);
+                        return;
+                    }
+
+                    // Если монеты недостаточно для текущего объёма — уменьшаем объём
                     if (availableCoin < requiredQty)
                     {
-                        ConsoleLogger.Debug($"[ExecBot] Пропуск {sig.Symbol}: недостаточно {sig.Symbol} на {sellBook.Exchange} ({availableCoin:F6} < {requiredQty:F6})");
-                        Interlocked.Increment(ref _skippedNoFunds);
-                        return;
+                        decimal newTradeAmount = availableCoin * 0.95m * liveBuyPrice;
+                        ConsoleLogger.Info($"[ExecBot] {sig.Symbol}: объём сделки уменьшен с ${actualTradeAmount:F2} до ${newTradeAmount:F2} (ограничено балансом {sig.Symbol} на {sellBook.Exchange}: {availableCoin:F6})");
+                        actualTradeAmount = newTradeAmount;
                     }
                 }
             }
 
+            // === Проверка лимитов и cooldown ===
             string key = $"{sig.Symbol}_{buyBook.Exchange}_{sellBook.Exchange}";
-            if (_trades.ContainsKey(key)) return;
-            if (_trades.Count >= _config.Settings.MaxConcurrentPositions) return;
-            if (_cooldowns.TryGetValue(key, out var cd) && (DateTime.UtcNow - cd).TotalMinutes < CooldownMinutes) return;
+            if (_trades.ContainsKey(key))
+            {
+                Interlocked.Increment(ref _skippedTooManyPos);
+                return;
+            }
+            if (_trades.Count >= _config.Settings.MaxConcurrentPositions)
+            {
+                Interlocked.Increment(ref _skippedTooManyPos);
+                ConsoleLogger.Debug($"[ExecBot] Пропуск {sig.Symbol}: превышен лимит позиций ({_trades.Count} >= {_config.Settings.MaxConcurrentPositions})");
+                return;
+            }
+            if (_cooldowns.TryGetValue(key, out var cd) && (DateTime.UtcNow - cd).TotalMinutes < CooldownMinutes)
+            {
+                Interlocked.Increment(ref _skippedCooldown);
+                return;
+            }
 
             decimal qty = actualTradeAmount / liveBuyPrice;
 
@@ -300,6 +358,58 @@ public class ExecutionBot : IBotController
         _cooldowns[key] = DateTime.UtcNow;
     }
 
+    /// <summary>
+    /// Логирует итоговую статистику с детализацией причин пропусков.
+    /// </summary>
+    private void LogFinalStatistics()
+    {
+        long totalSkipped = _skippedNotReady + _skippedNotXSpread + _skippedMinExchanges +
+                           _skippedNoKey + _skippedSameExchange + _skippedLowEdge +
+                           _skippedNoUsdt + _skippedNoCoin + _skippedTooManyPos +
+                           _skippedCooldown + _skippedPaused;
+
+        ConsoleLogger.Info($"\n[ExecutionBot] === ИТОГОВАЯ СТАТИСТИКА ===");
+        ConsoleLogger.Info($"  СДЕЛКИ:");
+        ConsoleLogger.Info($"    FILLED (успешных)    = {_filled}");
+        ConsoleLogger.Info($"    UNWOUND (разножка)   = {_unwound}");
+        ConsoleLogger.Info($"    NO_FILL (таймаут)    = {_noFill}");
+        ConsoleLogger.Info($"    ИТОГО сделок         = {_filled + _unwound + _noFill}");
+        ConsoleLogger.Info($"  PnL: ${_totalPnl:+0.00;-0.00}");
+        ConsoleLogger.Info($"  ПРОПУЩЕНО СИГНАЛОВ: {totalSkipped}");
+        ConsoleLogger.Info($"    Системные причины:");
+        ConsoleLogger.Info($"      Движок не готов    = {_skippedNotReady}");
+        ConsoleLogger.Info($"      Не XSPREAD         = {_skippedNotXSpread}");
+        ConsoleLogger.Info($"      Мин. бирж          = {_skippedMinExchanges}");
+        ConsoleLogger.Info($"      Нет API-ключей     = {_skippedNoKey}");
+        ConsoleLogger.Info($"      Одна биржа         = {_skippedSameExchange}");
+        ConsoleLogger.Info($"      Торговля на паузе  = {_skippedPaused}");
+        ConsoleLogger.Info($"    Торговые причины:");
+        ConsoleLogger.Info($"      Низкий edge        = {_skippedLowEdge}  ← STALE");
+        ConsoleLogger.Info($"      Нет USDT           = {_skippedNoUsdt}");
+        ConsoleLogger.Info($"      Нет монеты         = {_skippedNoCoin}");
+        ConsoleLogger.Info($"      Лимит позиций      = {_skippedTooManyPos}");
+        ConsoleLogger.Info($"      Cooldown           = {_skippedCooldown}");
+
+        // Анализ: какая причина доминирует?
+        var reasons = new Dictionary<string, long>
+        {
+            { "LOW_EDGE", _skippedLowEdge },
+            { "NO_USDT", _skippedNoUsdt },
+            { "NO_COIN", _skippedNoCoin },
+            { "MIN_EXCHANGES", _skippedMinExchanges },
+            { "NO_KEY", _skippedNoKey },
+            { "TOO_MANY_POS", _skippedTooManyPos },
+            { "COOLDOWN", _skippedCooldown }
+        };
+
+        var topReason = reasons.Where(r => r.Value > 0).OrderByDescending(r => r.Value).FirstOrDefault();
+        if (topReason.Value > 0)
+        {
+            double pct = (double)topReason.Value / Math.Max(totalSkipped, 1) * 100;
+            ConsoleLogger.Warning($"\n[ExecutionBot] ⚠ ГЛАВНАЯ ПРИЧИНА ПРОПУСКОВ: {topReason.Key} ({topReason.Value} сигналов, {pct:F1}% от всех пропусков)");
+        }
+    }
+
     public Task StartTradingAsync() { _isTrading = true; _isPaused = false; return Task.CompletedTask; }
     public Task StopTradingAsync() { _isTrading = false; return Task.CompletedTask; }
     public Task PauseTradingAsync() { _isPaused = true; return Task.CompletedTask; }
@@ -320,7 +430,6 @@ public class ExecutionBot : IBotController
 
     /// <summary>
     /// Проверяет наличие API-ключа для биржи в конфигурации.
-    /// Проверяется только наличие (не пустая строка), валидность ключа не проверяется.
     /// </summary>
     private bool HasApiKey(string exchange)
     {

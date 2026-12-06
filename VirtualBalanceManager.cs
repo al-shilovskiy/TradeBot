@@ -1,4 +1,6 @@
-﻿using System;
+﻿// Version: 1.3.0
+
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -11,6 +13,8 @@ public class VirtualBalanceManager
     private readonly Dictionary<string, Dictionary<string, decimal>> _balances;
     private readonly string _configPath;
     private readonly object _lock = new object();
+
+    private readonly object _balanceLock = new object();
 
     public VirtualBalanceManager(string configPath)
     {
@@ -103,6 +107,100 @@ public class VirtualBalanceManager
                 }
             }
             return total;
+        }
+    }
+
+    /// <summary>
+    /// Атомарная операция обновления баланса.
+    /// Возвращает false, если баланс ушёл бы в минус.
+    /// </summary>
+    public bool TryUpdateBalance(string exchange, string currency, decimal delta)
+    {
+        lock (_balanceLock)
+        {
+            if (!_balances.TryGetValue(exchange, out var exchangeBalances))
+            {
+                exchangeBalances = new Dictionary<string, decimal>();
+                _balances[exchange] = exchangeBalances;
+            }
+
+            if (!exchangeBalances.TryGetValue(currency, out var currentBalance))
+            {
+                currentBalance = 0;
+            }
+
+            decimal newBalance = currentBalance + delta;
+
+            // Защита от отрицательных балансов (с небольшим допуском на погрешность округления)
+            if (newBalance < -0.00000001m)
+            {
+                ConsoleLogger.Error($"[VirtualBalanceManager] ОТКАЗ: {exchange} {currency} {delta:+0.000000;-0.000000} привело бы к отрицательному балансу {newBalance:F8}. Операция отклонена.");
+                return false;
+            }
+
+            exchangeBalances[currency] = newBalance;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Атомарная проверка и списание нескольких валют.
+    /// Все операции выполняются вместе: либо все проходят, либо ни одной.
+    /// </summary>
+    public bool TryExecuteBatch(Dictionary<string, Dictionary<string, decimal>> operations)
+    {
+        lock (_balanceLock)
+        {
+            // Шаг 1: Проверяем все операции
+            foreach (var exchangeOp in operations)
+            {
+                var exchange = exchangeOp.Key;
+                if (!_balances.TryGetValue(exchange, out var exchangeBalances))
+                {
+                    exchangeBalances = new Dictionary<string, decimal>();
+                    _balances[exchange] = exchangeBalances;
+                }
+
+                foreach (var currencyOp in exchangeOp.Value)
+                {
+                    var currency = currencyOp.Key;
+                    var delta = currencyOp.Value;
+
+                    if (!exchangeBalances.TryGetValue(currency, out var currentBalance))
+                    {
+                        currentBalance = 0;
+                    }
+
+                    decimal newBalance = currentBalance + delta;
+                    if (newBalance < -0.00000001m)
+                    {
+                        ConsoleLogger.Error($"[VirtualBalanceManager] ОТКАЗ batch: {exchange} {currency} {delta:+0.000000;-0.000000} привело бы к {newBalance:F8}");
+                        return false;
+                    }
+                }
+            }
+
+            // Шаг 2: Применяем все операции
+            foreach (var exchangeOp in operations)
+            {
+                var exchange = exchangeOp.Key;
+                var exchangeBalances = _balances[exchange];
+
+                foreach (var currencyOp in exchangeOp.Value)
+                {
+                    var currency = currencyOp.Key;
+                    var delta = currencyOp.Value;
+
+                    if (!exchangeBalances.TryGetValue(currency, out var currentBalance))
+                    {
+                        currentBalance = 0;
+                    }
+
+                    exchangeBalances[currency] = currentBalance + delta;
+                }
+            }
+
+            return true;
         }
     }
 }
